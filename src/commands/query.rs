@@ -1,481 +1,230 @@
 use crate::args::*;
-use crate::f1r3fly_api::F1r3flyApi;
-use reqwest;
+use crate::commands::CliResult;
+use crate::endpoint::Endpoint;
+use crate::f1r3fly_api::BlockSummary;
+use crate::node_http::NodeHttp;
+use crate::pos::{parse_pos_snapshot, PosSnapshot, POS_SNAPSHOT_QUERY};
+use crate::rho_value::RhoValue;
 use serde_json;
-use std::collections::{HashSet, VecDeque};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
-pub async fn status_command(args: &HttpArgs) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "🔍 Getting node status from {}:{}",
-        args.host, args.http_port
-    );
-
-    let url = format!("http://{}:{}/status", args.host, args.http_port);
-    let client = reqwest::Client::new();
+pub async fn status_command(args: &HttpNodeArgs) -> CliResult {
+    let node = args.node()?;
+    println!(" Getting node status from {}", node.endpoint());
 
     let start_time = Instant::now();
+    let status: crate::f1r3fly_api::NodeStatus =
+        serde_json::from_value(node.get_json("/api/status").await?)?;
+    let duration = start_time.elapsed();
 
-    match client.get(&url).send().await {
-        Ok(response) => {
-            let duration = start_time.elapsed();
-            if response.status().is_success() {
-                let status_text = response.text().await?;
-                let status_json: serde_json::Value = serde_json::from_str(&status_text)?;
-
-                println!("✅ Node status retrieved successfully!");
-                println!("⏱️  Time taken: {:.2?}", duration);
-                println!("📊 Node Status:");
-                println!("{}", serde_json::to_string_pretty(&status_json)?);
-            } else {
-                println!("❌ Failed to get node status: HTTP {}", response.status());
-                println!("Error: {}", response.text().await?);
-            }
-        }
-        Err(e) => {
-            println!("❌ Connection failed!");
-            println!("Error: {}", e);
-            return Err(e.into());
-        }
+    fn fmt<T: std::fmt::Display>(v: Option<T>) -> String {
+        v.map(|x| x.to_string()).unwrap_or_else(|| "N/A".into())
     }
+    println!(" Node status retrieved successfully!");
+    println!(" Time taken: {duration:.2?}");
+    println!();
+    println!("  Address:       {}", status.address);
+    println!("  Network:       {}", status.network_id);
+    println!("  Shard:         {}", status.shard_id);
+    println!("  Peers:         {}", status.peers);
+    println!("  Nodes:         {}", status.nodes);
+    println!("  Min Phlo:      {}", status.min_phlo_price);
+    if !status.native_token_name.is_empty() {
+        println!(
+            "  Native Token:  {} ({}, {} decimals)",
+            status.native_token_name,
+            status.native_token_symbol,
+            fmt(status.native_token_decimals)
+        );
+    }
+    println!(
+        "  LFB Number:    {}",
+        fmt(status.last_finalized_block_number)
+    );
+    println!("  Validator:     {}", fmt(status.is_validator));
+    println!("  Read Only:     {}", fmt(status.is_read_only));
+    println!("  Ready:         {}", fmt(status.is_ready));
+    println!(
+        "  Epoch:         {} (length: {})",
+        fmt(status.current_epoch),
+        fmt(status.epoch_length)
+    );
+    println!("  Version:       {}", status.version);
 
     Ok(())
 }
 
-pub async fn blocks_command(args: &BlocksArgs) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn blocks_command(args: &BlocksArgs) -> CliResult {
+    let node = args.node.node()?;
     let start_time = Instant::now();
-    let client = reqwest::Client::new();
 
     if let Some(block_hash) = &args.block_hash {
-        println!("🔍 Getting specific block: {}", block_hash);
-        let url = format!(
-            "http://{}:{}/api/block/{}",
-            args.host, args.http_port, block_hash
-        );
-
-        match client.get(&url).send().await {
-            Ok(response) => {
-                let duration = start_time.elapsed();
-                if response.status().is_success() {
-                    let block_text = response.text().await?;
-                    let block_json: serde_json::Value = serde_json::from_str(&block_text)?;
-
-                    println!("✅ Block retrieved successfully!");
-                    println!("⏱️  Time taken: {:.2?}", duration);
-                    println!("🧱 Block Details:");
-                    println!("{}", serde_json::to_string_pretty(&block_json)?);
-                } else {
-                    println!("❌ Failed to get block: HTTP {}", response.status());
-                    println!("Error: {}", response.text().await?);
-                }
-            }
-            Err(e) => {
-                println!("❌ Connection failed!");
-                println!("Error: {}", e);
-                return Err(e.into());
-            }
-        }
+        println!(" Getting specific block: {block_hash}");
+        let block_json = node.get_json(&format!("/api/block/{block_hash}")).await?;
+        println!(" Block retrieved successfully!");
+        println!(" Time taken: {:.2?}", start_time.elapsed());
+        println!(" Block Details:");
+        println!("{}", serde_json::to_string_pretty(&block_json)?);
     } else {
         println!(
-            "🔍 Getting {} recent blocks from {}:{}",
-            args.number, args.host, args.http_port
+            " Getting {} recent blocks from {}",
+            args.number,
+            node.endpoint()
         );
-        let url = format!(
-            "http://{}:{}/api/blocks/{}",
-            args.host, args.http_port, args.number
+        let blocks_json = node
+            .get_json(&format!("/api/blocks/{}", args.number))
+            .await?;
+        println!(" Blocks retrieved successfully!");
+        println!(" Time taken: {:.2?}", start_time.elapsed());
+        println!(" Recent Blocks:");
+        println!("{}", serde_json::to_string_pretty(&blocks_json)?);
+    }
+
+    Ok(())
+}
+
+pub async fn bonds_command(args: &ReadOnlyHttpArgs) -> CliResult {
+    let node = args.node()?;
+    println!(" Getting validator bonds from {}", node.endpoint());
+
+    let start_time = Instant::now();
+    let snapshot = fetch_pos_snapshot(&node).await?;
+
+    println!(" Validator bonds retrieved successfully!");
+    println!(" Time taken: {:.2?}", start_time.elapsed());
+    println!();
+
+    let total_stake: num_bigint::BigUint = snapshot.bonds.values().sum();
+    println!(
+        " Bonded Validators ({} total, {total_stake} total stake):",
+        snapshot.bonds.len()
+    );
+    println!();
+
+    for (i, (key, stake)) in snapshot.bonds.iter().enumerate() {
+        let activation = if snapshot.is_active(key) {
+            ""
+        } else {
+            " (not active)"
+        };
+        println!(
+            " {}. {} (stake: {stake}){activation}",
+            i + 1,
+            abbreviate_key(key)
         );
+    }
 
-        match client.get(&url).send().await {
-            Ok(response) => {
-                let duration = start_time.elapsed();
-                if response.status().is_success() {
-                    let blocks_text = response.text().await?;
-                    let blocks_json: serde_json::Value = serde_json::from_str(&blocks_text)?;
+    Ok(())
+}
 
-                    println!("✅ Blocks retrieved successfully!");
-                    println!("⏱️  Time taken: {:.2?}", duration);
-                    println!("🧱 Recent Blocks:");
-                    println!("{}", serde_json::to_string_pretty(&blocks_json)?);
-                } else {
-                    println!("❌ Failed to get blocks: HTTP {}", response.status());
-                    println!("Error: {}", response.text().await?);
-                }
-            }
-            Err(e) => {
-                println!("❌ Connection failed!");
-                println!("Error: {}", e);
-                return Err(e.into());
-            }
+pub async fn active_validators_command(args: &ReadOnlyHttpArgs) -> CliResult {
+    let node = args.node()?;
+    println!(" Getting active validators from {}", node.endpoint());
+
+    let start_time = Instant::now();
+    let snapshot = fetch_pos_snapshot(&node).await?;
+
+    println!(" Active validators retrieved successfully!");
+    println!(" Time taken: {:.2?}", start_time.elapsed());
+    println!();
+
+    let total_stake: num_bigint::BigUint = snapshot
+        .active
+        .iter()
+        .filter_map(|key| snapshot.stake(key))
+        .sum();
+    println!(
+        " Active Validators ({} total, {total_stake} total stake):",
+        snapshot.active.len()
+    );
+    println!();
+
+    for (i, key) in snapshot.active.iter().enumerate() {
+        match snapshot.stake(key) {
+            Some(stake) => println!(" {}. {} (stake: {stake})", i + 1, abbreviate_key(key)),
+            None => println!(" {}. {} (not bonded)", i + 1, abbreviate_key(key)),
         }
     }
 
     Ok(())
 }
 
-pub async fn bonds_command(args: &HttpArgs) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "🔍 Getting validator bonds from {}:{}",
-        args.host, args.http_port
-    );
-
-    let url = format!("http://{}:{}/api/explore-deploy", args.host, args.http_port);
-    let client = reqwest::Client::new();
-
-    let rholang_query = include_str!("../../rho_examples/cli/bonds_query.rho");
-
-    let body = serde_json::json!({
-        "term": rholang_query
-    });
+pub async fn wallet_balance_command(args: &WalletBalanceArgs) -> CliResult {
+    println!(" Checking wallet balance for address: {}", args.address);
 
     let start_time = Instant::now();
+    let balance = args.node.node()?.balance(&args.address, None).await?;
 
-    match client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(response) => {
-            let duration = start_time.elapsed();
-            if response.status().is_success() {
-                let bonds_text = response.text().await?;
-                let bonds_json: serde_json::Value = serde_json::from_str(&bonds_text)?;
-
-                println!("✅ Validator bonds retrieved successfully!");
-                println!("⏱️  Time taken: {:.2?}", duration);
-                println!();
-
-                // Parse and display bonds data in a clean format
-                if let Some(block) = bonds_json.get("block") {
-                    if let Some(bonds) = block.get("bonds") {
-                        if let Some(bonds_array) = bonds.as_array() {
-                            let validator_count = bonds_array.len();
-                            let total_stake: i64 = bonds_array
-                                .iter()
-                                .filter_map(|bond| bond.get("stake")?.as_i64())
-                                .sum();
-
-                            println!(
-                                "🔗 Bonded Validators ({} total, {} total stake):",
-                                validator_count, total_stake
-                            );
-                            println!();
-
-                            for (i, bond) in bonds_array.iter().enumerate() {
-                                if let (Some(validator), Some(stake)) = (
-                                    bond.get("validator").and_then(|v| v.as_str()),
-                                    bond.get("stake").and_then(|s| s.as_i64()),
-                                ) {
-                                    // Truncate long validator keys for readability
-                                    let truncated_key = if validator.len() > 16 {
-                                        format!(
-                                            "{}...{}",
-                                            &validator[..8],
-                                            &validator[validator.len() - 8..]
-                                        )
-                                    } else {
-                                        validator.to_string()
-                                    };
-
-                                    println!("  {}. {} (stake: {})", i + 1, truncated_key, stake);
-                                }
-                            }
-                        } else {
-                            println!("❌ Invalid bonds format in response");
-                        }
-                    } else {
-                        println!("❌ No bonds data found in response");
-                    }
-                } else {
-                    println!("❌ No block data found in response");
-                }
-            } else {
-                println!("❌ Failed to get bonds: HTTP {}", response.status());
-                println!("Error: {}", response.text().await?);
-            }
-        }
-        Err(e) => {
-            println!("❌ Connection failed!");
-            println!("Error: {}", e);
-            return Err(e.into());
-        }
-    }
+    println!("Wallet balance retrieved successfully!");
+    println!("Time taken: {:.2?}", start_time.elapsed());
+    println!("Balance for {}: {}", balance.address, balance.dust);
+    println!(
+        "Block hash: {}, Block number: {}",
+        balance.block.hash, balance.block.number
+    );
 
     Ok(())
 }
 
-pub async fn active_validators_command(args: &HttpArgs) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "🔍 Getting active validators from {}:{}",
-        args.host, args.http_port
-    );
-
-    let url = format!("http://{}:{}/api/explore-deploy", args.host, args.http_port);
-    let client = reqwest::Client::new();
-
-    let rholang_query = include_str!("../../rho_examples/cli/active_validators.rho");
-
-    let body = serde_json::json!({
-        "term": rholang_query
-    });
+pub async fn bond_status_command(args: &BondStatusArgs) -> CliResult {
+    println!(" Checking bond status for public key: {}", args.public_key);
 
     let start_time = Instant::now();
+    let response = args
+        .node
+        .node()?
+        .get_json(&format!("/api/bond-status/{}", args.public_key))
+        .await?;
+    let duration = start_time.elapsed();
+    let is_bonded = response
+        .get("isBonded")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| format!("unexpected bond-status response: {response}"))?;
 
-    match client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(response) => {
-            let duration = start_time.elapsed();
-            if response.status().is_success() {
-                let validators_text = response.text().await?;
-                let validators_json: serde_json::Value = serde_json::from_str(&validators_text)?;
-
-                println!("✅ Active validators retrieved successfully!");
-                println!("⏱️  Time taken: {:.2?}", duration);
-                println!();
-
-                // Parse and display validator data in a clean format
-                if let Some(block) = validators_json.get("block") {
-                    if let Some(bonds) = block.get("bonds") {
-                        if let Some(bonds_array) = bonds.as_array() {
-                            let validator_count = bonds_array.len();
-                            let total_stake: i64 = bonds_array
-                                .iter()
-                                .filter_map(|bond| bond.get("stake")?.as_i64())
-                                .sum();
-
-                            println!(
-                                "👥 Active Validators ({} total, {} total stake):",
-                                validator_count, total_stake
-                            );
-                            println!();
-
-                            for (i, bond) in bonds_array.iter().enumerate() {
-                                if let (Some(validator), Some(stake)) = (
-                                    bond.get("validator").and_then(|v| v.as_str()),
-                                    bond.get("stake").and_then(|s| s.as_i64()),
-                                ) {
-                                    // Truncate long validator keys for readability
-                                    let truncated_key = if validator.len() > 16 {
-                                        format!(
-                                            "{}...{}",
-                                            &validator[..8],
-                                            &validator[validator.len() - 8..]
-                                        )
-                                    } else {
-                                        validator.to_string()
-                                    };
-
-                                    println!("  {}. {} (stake: {})", i + 1, truncated_key, stake);
-                                }
-                            }
-                        } else {
-                            println!("❌ Invalid bonds format in response");
-                        }
-                    } else {
-                        println!("❌ No bonds data found in response");
-                    }
-                } else {
-                    println!("❌ No block data found in response");
-                }
-            } else {
-                println!(
-                    "❌ Failed to get active validators: HTTP {}",
-                    response.status()
-                );
-                println!("Error: {}", response.text().await?);
-            }
-        }
-        Err(e) => {
-            println!("❌ Connection failed!");
-            println!("Error: {}", e);
-            return Err(e.into());
-        }
+    println!(" Time taken: {duration:.2?}");
+    if is_bonded {
+        println!(" Validator is BONDED");
+    } else {
+        println!(" Validator is NOT BONDED");
     }
-
-    Ok(())
-}
-
-pub async fn wallet_balance_command(
-    args: &WalletBalanceArgs,
-) -> Result<(String, String), Box<dyn std::error::Error>> {
     println!(
-        "🔍 Checking wallet balance for address: {}, host: {}, port: {}",
-        args.address, args.host, args.grpc_port
-    );
-
-    let f1r3fly_api = F1r3flyApi::new_readonly(&args.host, args.grpc_port);
-
-    let balance_template = include_str!("../../rho_examples/cli/get_balance.rho");
-
-    let balance_query = balance_template.replace("{}", &args.address);
-
-    let start_time = Instant::now();
-
-    match f1r3fly_api
-        .exploratory_deploy(&balance_query, None, false)
-        .await
-    {
-        Ok((balance, block_info)) => {
-            let duration = start_time.elapsed();
-            println!("Wallet balance retrieved successfully!");
-            println!("Time taken: {:.2?}", duration);
-            
-            let balance_display = balance.parse::<f64>().map(|b| b / 100_000_000.0).unwrap_or(0.0);
-            println!("Balance for {}: {} tokens", args.address, balance_display);
-            println!("{}", block_info);
-
-            return Ok((balance, block_info));
-        }
-        Err(e) => {
-            println!("Failed to get wallet balance!");
-            println!("Error: {}", e);
-            return Err(e.into());
-        }
-    }
-}
-
-pub async fn bond_status_command(args: &BondStatusArgs) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "🔍 Checking bond status for public key: {}",
+        " Activation and withdrawal progress: node_cli validator-status -k {} --http <read-only node>",
         args.public_key
     );
 
-    let url = format!("http://{}:{}/api/explore-deploy", args.host, args.http_port);
-    let client = reqwest::Client::new();
-
-    // Get all bonds first, then check if our public key is in there
-    let rholang_query = include_str!("../../rho_examples/cli/bonds_query.rho");
-
-    let body = serde_json::json!({
-        "term": rholang_query
-    });
-
-    let start_time = Instant::now();
-
-    match client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(response) => {
-            let duration = start_time.elapsed();
-            if response.status().is_success() {
-                let bonds_text = response.text().await?;
-                let bonds_json: serde_json::Value = serde_json::from_str(&bonds_text)?;
-
-                println!("✅ Bond information retrieved successfully!");
-                println!("⏱️  Time taken: {:.2?}", duration);
-
-                // Check if the public key exists in the bonds
-                let is_bonded = check_if_key_is_bonded(&bonds_json, &args.public_key);
-
-                if is_bonded {
-                    println!("🔗 ✅ Validator is BONDED");
-                    println!("📍 Public key: {}", args.public_key);
-                } else {
-                    println!("🔗 ❌ Validator is NOT BONDED");
-                    println!("📍 Public key: {}", args.public_key);
-                }
-
-                println!("\n📊 Full bonds data:");
-                println!("{}", serde_json::to_string_pretty(&bonds_json)?);
-            } else {
-                println!("❌ Failed to get bond status: HTTP {}", response.status());
-                println!("Error: {}", response.text().await?);
-            }
-        }
-        Err(e) => {
-            println!("❌ Connection failed!");
-            println!("Error: {}", e);
-            return Err(e.into());
-        }
-    }
-
     Ok(())
 }
 
-fn check_if_key_is_bonded(bonds_json: &serde_json::Value, target_public_key: &str) -> bool {
-    // Navigate through the JSON structure to find bonds
-    // The structure is: block.bonds[].validator
-    if let Some(block) = bonds_json.get("block") {
-        if let Some(bonds_array) = block.get("bonds") {
-            if let Some(bonds) = bonds_array.as_array() {
-                // Check each bond entry
-                for bond in bonds {
-                    if let Some(validator) = bond.get("validator") {
-                        if let Some(validator_key) = validator.as_str() {
-                            if validator_key == target_public_key {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-pub async fn metrics_command(args: &HttpArgs) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "🔍 Getting node metrics from {}:{}",
-        args.host, args.http_port
-    );
-
-    let url = format!("http://{}:{}/metrics", args.host, args.http_port);
-    let client = reqwest::Client::new();
+pub async fn metrics_command(args: &HttpNodeArgs) -> CliResult {
+    let node = args.node()?;
+    println!(" Getting node metrics from {}", node.endpoint());
 
     let start_time = Instant::now();
+    let metrics_text = node.get_text("/metrics").await?;
 
-    match client.get(&url).send().await {
-        Ok(response) => {
-            let duration = start_time.elapsed();
-            if response.status().is_success() {
-                let metrics_text = response.text().await?;
+    println!(" Node metrics retrieved successfully!");
+    println!(" Time taken: {:.2?}", start_time.elapsed());
+    println!(" Node Metrics:");
 
-                println!("✅ Node metrics retrieved successfully!");
-                println!("⏱️  Time taken: {:.2?}", duration);
-                println!("📊 Node Metrics:");
+    let lines: Vec<&str> = metrics_text
+        .lines()
+        .filter(|line| {
+            line.contains("peers")
+                || line.contains("blocks")
+                || line.contains("consensus")
+                || line.contains("casper")
+                || line.contains("rspace")
+        })
+        .collect();
 
-                // Filter and display key metrics
-                let lines: Vec<&str> = metrics_text
-                    .lines()
-                    .filter(|line| {
-                        line.contains("peers")
-                            || line.contains("blocks")
-                            || line.contains("consensus")
-                            || line.contains("casper")
-                            || line.contains("rspace")
-                    })
-                    .collect();
-
-                if lines.is_empty() {
-                    println!("📊 All Metrics:");
-                    println!("{}", metrics_text);
-                } else {
-                    println!("📊 Key Metrics (peers, blocks, consensus):");
-                    for line in lines {
-                        println!("{}", line);
-                    }
-                    println!("\n💡 Use --verbose flag (if implemented) to see all metrics");
-                }
-            } else {
-                println!("❌ Failed to get metrics: HTTP {}", response.status());
-                println!("Error: {}", response.text().await?);
-            }
-        }
-        Err(e) => {
-            println!("❌ Connection failed!");
-            println!("Error: {}", e);
-            return Err(e.into());
+    if lines.is_empty() {
+        println!(" All Metrics:");
+        println!("{metrics_text}");
+    } else {
+        println!(" Key Metrics (peers, blocks, consensus):");
+        for line in lines {
+            println!("{line}");
         }
     }
 
@@ -508,69 +257,32 @@ impl DiscoveredPeer {
                 .to_string(),
         })
     }
-
-    fn uri_key(&self) -> String {
-        format!("{}:{}", self.host, self.protocol_port)
-    }
 }
 
-// Helper function to query a node's status and return full JSON response
-async fn query_node_status(
-    client: &reqwest::Client,
-    host: &str,
-    port: u16,
+/// A node's `/api/status`, with the request and answer printed when `debug` is set.
+pub(crate) async fn query_node_status(
+    node: &NodeHttp,
     debug: bool,
-) -> Result<(serde_json::Value, String), String> {
-    let url = format!("http://{}:{}/status", host, port);
-
+) -> crate::Result<serde_json::Value> {
     if debug {
-        println!("\n🐛 [DEBUG] HTTP Request:");
-        println!("   Method: GET");
-        println!("   URL: {}", url);
+        println!("\n [DEBUG] GET {}/api/status", node.endpoint());
     }
-
-    match client.get(&url).send().await {
-        Ok(response) => {
-            let status_code = response.status();
-
-            if debug {
-                println!("🐛 [DEBUG] HTTP Response:");
-                println!("   Status: {}", status_code);
-                println!("   Headers: {:#?}", response.headers());
-            }
-
-            if status_code.is_success() {
-                match response.text().await {
-                    Ok(status_text) => {
-                        if debug {
-                            println!("🐛 [DEBUG] Response Body:");
-                            if let Ok(pretty) = serde_json::to_string_pretty(
-                                &serde_json::from_str::<serde_json::Value>(&status_text)
-                                    .unwrap_or(serde_json::json!({})),
-                            ) {
-                                for line in pretty.lines() {
-                                    println!("   {}", line);
-                                }
-                            }
-                        }
-                        match serde_json::from_str::<serde_json::Value>(&status_text) {
-                            Ok(json) => Ok((json, status_text)),
-                            Err(_) => Err("Invalid JSON response".to_string()),
-                        }
-                    }
-                    Err(_) => Err("Failed to read response".to_string()),
+    let status = node.get_json("/api/status").await;
+    if debug {
+        match &status {
+            Ok(json) => {
+                println!(" [DEBUG] Response Body:");
+                for line in serde_json::to_string_pretty(json)
+                    .unwrap_or_default()
+                    .lines()
+                {
+                    println!(" {line}");
                 }
-            } else {
-                Err(format!("HTTP {}", status_code))
             }
-        }
-        Err(e) => {
-            if debug {
-                println!("🐛 [DEBUG] Error: {}", e);
-            }
-            Err("Connection failed".to_string())
+            Err(error) => println!(" [DEBUG] Error: {error}"),
         }
     }
+    status
 }
 
 // Helper function to extract peer list from status JSON
@@ -592,217 +304,116 @@ fn extract_peers(status_json: &serde_json::Value) -> Vec<DiscoveredPeer> {
 
 // Display peer details in a formatted way
 fn display_peer_info(peer: &DiscoveredPeer, indent: &str) {
-    println!("{}├─ 🔗 Address: {}", indent, peer.address);
-    println!("{}├─ 📍 Node ID: {}", indent, peer.node_id);
-    println!("{}├─ 🏠 Host: {}", indent, peer.host);
-    println!("{}├─ 🔌 Protocol Port: {}", indent, peer.protocol_port);
-    println!("{}├─ 🔍 Discovery Port: {}", indent, peer.discovery_port);
-    println!("{}└─ 📡 Status: {}", indent, peer.connection_status);
+    println!("{} Address: {}", indent, peer.address);
+    println!("{} Node ID: {}", indent, peer.node_id);
+    println!("{} Host: {}", indent, peer.host);
+    println!("{} Protocol Port: {}", indent, peer.protocol_port);
+    println!("{} Discovery Port: {}", indent, peer.discovery_port);
+    println!("{} Status: {}", indent, peer.connection_status);
 }
 
-pub async fn network_health_command(
-    args: &NetworkHealthArgs,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // Validate host and ports combination early
-    if let Err(e) = validate_host_and_ports(&args.host, &args.custom_ports) {
-        println!("❌ {}", e);
-        return Err(e.into());
-    }
+/// The HTTP endpoints of a single-host Docker shard, checked when
+/// network-health is given no nodes.
+const SINGLE_HOST_SHARD: [(&str, &str); 5] = [
+    ("Bootstrap", "http://localhost:40403"),
+    ("Validator1", "http://localhost:40413"),
+    ("Validator2", "http://localhost:40423"),
+    ("Validator3", "http://localhost:40433"),
+    ("Observer", "http://localhost:40453"),
+];
 
-    println!("🌐 Checking F1r3fly network health");
+pub async fn network_health_command(args: &NetworkHealthArgs) -> CliResult {
+    println!(" Checking F1r3fly network health");
 
-    let mut ports_to_check = Vec::new();
+    let nodes_to_check: Vec<(&str, Endpoint)> = if args.nodes.is_empty() {
+        SINGLE_HOST_SHARD
+            .iter()
+            .map(|(label, url)| {
+                (
+                    *label,
+                    Endpoint::parse(url).expect("a well-formed constant"),
+                )
+            })
+            .collect()
+    } else {
+        args.nodes
+            .iter()
+            .map(|node| ("Node", node.clone()))
+            .collect()
+    };
+    let connect = |endpoint: &Endpoint| -> CliResult<NodeHttp> {
+        Ok(NodeHttp::new(args.transport.apply(endpoint)?)?)
+    };
 
-    if args.standard_ports {
-        // Standard F1r3fly shard ports from the docker configuration
-        ports_to_check.extend_from_slice(&[
-            (40403, "Bootstrap"),
-            (40413, "Validator1"),
-            (40423, "Validator2"),
-            (40433, "Validator3"),
-            (40453, "Observer"),
-        ]);
-    }
-
-    // Add custom ports if specified
-    if let Some(custom_ports_str) = &args.custom_ports {
-        for port_str in custom_ports_str.split(',') {
-            if let Ok(port) = port_str.trim().parse::<u16>() {
-                ports_to_check.push((port, "Custom"));
-            }
-        }
-    }
-
-    if ports_to_check.is_empty() {
-        println!("❌ No ports specified to check");
-        return Ok(());
-    }
-
-    let client = reqwest::Client::new();
     let mut healthy_nodes = 0;
     let mut total_nodes = 0;
     let mut all_peer_lists: Vec<Vec<DiscoveredPeer>> = Vec::new();
     let mut node_status_map: Vec<(String, bool, serde_json::Value)> = Vec::new();
 
-    if args.recursive {
-        // Recursive peer discovery mode
-        println!(
-            "🔍 Starting recursive peer discovery (max peers: {})\n",
-            if args.max_peers <= 0 {
-                "unlimited".to_string()
-            } else {
-                args.max_peers.to_string()
-            }
-        );
+    println!(" Checking {} nodes...\n", nodes_to_check.len());
 
-        let mut visited = HashSet::new();
-        let mut queue: VecDeque<(String, u16)> = VecDeque::new();
-        let mut discovered_peers = Vec::new();
+    for (node_type, endpoint) in &nodes_to_check {
+        total_nodes += 1;
+        let uri_key = endpoint.to_string();
 
-        // Initialize queue with specified ports
-        for (port, _) in &ports_to_check {
-            let uri_key = format!("{}:{}", args.host, port);
-            queue.push_back((args.host.clone(), *port));
-            visited.insert(uri_key);
-        }
+        print!(" {node_type} ({uri_key}): ");
 
-        // Process discovery queue
-        while !queue.is_empty() {
-            // Check if we've reached the peer limit
-            if args.max_peers > 0 && discovered_peers.len() >= args.max_peers as usize {
-                println!("\n⚠️  Reached maximum peer limit of {}", args.max_peers);
-                break;
-            }
+        match query_node_status(&connect(endpoint)?, args.debug).await {
+            Ok(status_json) => {
+                healthy_nodes += 1;
+                let peer_count = status_json
+                    .get("peers")
+                    .and_then(|p| p.as_u64())
+                    .unwrap_or(0);
 
-            if let Some((host, port)) = queue.pop_front() {
-                total_nodes += 1;
-                let uri_key = format!("{}:{}", host, port);
+                println!(" HEALTHY ({peer_count} peers)");
 
-                print!("📊 Querying {}:{}: ", host, port);
+                // Store the status and peer list
+                node_status_map.push((uri_key, true, status_json.clone()));
+                let peers = extract_peers(&status_json);
+                all_peer_lists.push(peers);
 
-                match query_node_status(&client, &host, port, args.debug).await {
-                    Ok((status_json, _raw_response)) => {
-                        healthy_nodes += 1;
-                        println!("✅ HEALTHY");
-
-                        // Display full response including peer list
-                        node_status_map.push((uri_key.clone(), true, status_json.clone()));
-
-                        // Extract peers from this node
-                        let peers = extract_peers(&status_json);
-                        all_peer_lists.push(peers.clone());
-
-                        if args.verbose {
-                            println!("   📊 Peer count: {}", peers.len());
-                        }
-
-                        println!("   👥 Peers from this node:");
-                        for peer in &peers {
-                            let peer_uri = peer.uri_key();
-                            if !visited.contains(&peer_uri)
-                                && (args.max_peers <= 0
-                                    || discovered_peers.len() < args.max_peers as usize)
-                            {
-                                visited.insert(peer_uri);
-                                queue.push_back((peer.host.clone(), peer.protocol_port));
-                                discovered_peers.push(peer.clone());
-                                print!(
-                                    "      Added: {} ({}:{})",
-                                    peer.node_id, peer.host, peer.protocol_port
-                                );
-                                if args.verbose {
-                                    print!(" [status: {}]", peer.connection_status);
-                                }
-                                if args.max_peers > 0
-                                    && discovered_peers.len() >= args.max_peers as usize
-                                {
-                                    println!(" [LIMIT REACHED]");
-                                    break;
-                                }
-                                println!();
-                            }
-                        }
+                if args.verbose {
+                    if let Some(peers_from_endpoint) = status_json.get("peers") {
+                        println!(" Peers count from endpoint: {peers_from_endpoint}");
                     }
-                    Err(e) => {
-                        println!("❌ {}", e);
-                        node_status_map.push((uri_key, false, serde_json::json!({})));
+                    if let Some(version) = status_json.get("version") {
+                        println!(" Version: {version}");
+                    }
+                    if let Some(uptime) = status_json.get("uptime") {
+                        println!(" Uptime: {uptime}");
                     }
                 }
             }
-        }
-
-        println!("\n📈 Recursive Discovery Summary:");
-        println!("✅ Healthy nodes: {}/{}", healthy_nodes, total_nodes);
-        println!("🔗 Total discovered peers: {}", discovered_peers.len());
-    } else {
-        // Standard mode: just query specified ports
-        println!("🔍 Checking {} nodes...\n", ports_to_check.len());
-
-        for (port, node_type) in ports_to_check {
-            total_nodes += 1;
-            let uri_key = format!("{}:{}", args.host, port);
-
-            print!("📊 {} ({}:{}): ", node_type, args.host, port);
-
-            match query_node_status(&client, &args.host, port, args.debug).await {
-                Ok((status_json, _raw_response)) => {
-                    healthy_nodes += 1;
-                    let peer_count = status_json
-                        .get("peers")
-                        .and_then(|p| p.as_u64())
-                        .unwrap_or(0);
-
-                    println!("✅ HEALTHY ({} peers)", peer_count);
-
-                    // Store the status and peer list
-                    node_status_map.push((uri_key, true, status_json.clone()));
-                    let peers = extract_peers(&status_json);
-                    all_peer_lists.push(peers);
-
-                    if args.verbose {
-                        if let Some(peers_from_endpoint) = status_json.get("peers") {
-                            println!("   📊 Peers count from endpoint: {}", peers_from_endpoint);
-                        }
-                        if let Some(version) = status_json.get("version") {
-                            println!("   🔖 Version: {}", version);
-                        }
-                        if let Some(uptime) = status_json.get("uptime") {
-                            println!("   ⏱️  Uptime: {}", uptime);
-                        }
-                    }
-                }
-                Err(e) => {
-                    println!("❌ {}", e);
-                    node_status_map.push((uri_key, false, serde_json::json!({})));
-                }
+            Err(e) => {
+                println!(" {e}");
+                node_status_map.push((uri_key, false, serde_json::json!({})));
             }
         }
-
-        println!("\n📈 Network Health Summary:");
-        println!("✅ Healthy nodes: {}/{}", healthy_nodes, total_nodes);
     }
 
+    println!("\n Network Health Summary:");
+    println!(" Healthy nodes: {healthy_nodes}/{total_nodes}");
+
     // Display detailed peer information for each node
-    if !node_status_map.is_empty() && healthy_nodes > 0 {
-        if args.verbose {
-            println!("\n🔍 Detailed Peer Information:\n");
-            for (uri, is_healthy, status_json) in &node_status_map {
-                if *is_healthy {
-                    println!("📍 Node {}:", uri);
-                    let peers = extract_peers(status_json);
-                    if peers.is_empty() {
-                        println!("   └─ No peers discovered");
-                    } else {
-                        for (i, peer) in peers.iter().enumerate() {
-                            println!("   Peer {}:", i + 1);
-                            display_peer_info(peer, "      ");
-                            if i < peers.len() - 1 {
-                                println!();
-                            }
+    if !node_status_map.is_empty() && healthy_nodes > 0 && args.verbose {
+        println!("\n Detailed Peer Information:\n");
+        for (uri, is_healthy, status_json) in &node_status_map {
+            if *is_healthy {
+                println!(" Node {uri}:");
+                let peers = extract_peers(status_json);
+                if peers.is_empty() {
+                    println!(" No peers discovered");
+                } else {
+                    for (i, peer) in peers.iter().enumerate() {
+                        println!(" Peer {}:", i + 1);
+                        display_peer_info(peer, " ");
+                        if i < peers.len() - 1 {
+                            println!();
                         }
                     }
-                    println!();
                 }
+                println!();
             }
         }
     }
@@ -812,19 +423,19 @@ pub async fn network_health_command(
         let total_peer_count: usize = all_peer_lists.iter().map(|p| p.len()).sum();
         let avg_peers = total_peer_count as f64 / all_peer_lists.len() as f64;
 
-        println!("📊 Peer Statistics:");
-        println!("   Total peer entries: {}", total_peer_count);
-        println!("   Average peers per node: {:.1}", avg_peers);
+        println!(" Peer Statistics:");
+        println!(" Total peer entries: {total_peer_count}");
+        println!(" Average peers per node: {avg_peers:.1}");
 
         if args.verbose {
             let mut peer_counts_by_node: Vec<usize> =
                 all_peer_lists.iter().map(|p| p.len()).collect();
             peer_counts_by_node.sort();
             if let Some(min) = peer_counts_by_node.first() {
-                println!("   Minimum peers on a node: {}", min);
+                println!(" Minimum peers on a node: {min}");
             }
             if let Some(max) = peer_counts_by_node.last() {
-                println!("   Maximum peers on a node: {}", max);
+                println!(" Maximum peers on a node: {max}");
             }
 
             // Count peer connectivity status
@@ -837,139 +448,100 @@ pub async fn network_health_command(
                 })
                 .count();
             if connected_peers > 0 {
-                println!(
-                    "   Connected peers: {}/{}",
-                    connected_peers, total_peer_count
-                );
+                println!(" Connected peers: {connected_peers}/{total_peer_count}");
             }
         }
 
         if healthy_nodes == total_nodes {
-            println!("🎉 All queried nodes are HEALTHY!");
+            println!(" All queried nodes are HEALTHY!");
         } else {
-            println!("⚠️  Some nodes are unhealthy - check individual node logs");
+            println!(" Some nodes are unhealthy - check individual node logs");
         }
     } else if healthy_nodes == 0 {
-        println!("❌ No healthy nodes found - check if network is running");
+        println!(" No healthy nodes found - check if network is running");
     }
 
     Ok(())
 }
 
-pub async fn last_finalized_block_command(
-    args: &HttpArgs,
-) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "🔍 Getting last finalized block from {}:{}",
-        args.host, args.http_port
-    );
-
-    let url = format!(
-        "http://{}:{}/api/last-finalized-block",
-        args.host, args.http_port
-    );
-    let client = reqwest::Client::new();
+pub async fn last_finalized_block_command(args: &HttpNodeArgs) -> CliResult {
+    let node = args.node()?;
+    println!(" Getting last finalized block from {}", node.endpoint());
 
     let start_time = Instant::now();
+    let block_json = node.get_json("/api/last-finalized-block").await?;
+    let duration = start_time.elapsed();
 
-    match client.get(&url).send().await {
-        Ok(response) => {
-            let duration = start_time.elapsed();
-            if response.status().is_success() {
-                let block_text = response.text().await?;
-                let block_json: serde_json::Value = serde_json::from_str(&block_text)?;
+    println!(" Last finalized block retrieved successfully!");
+    println!(" Time taken: {duration:.2?}");
 
-                println!("✅ Last finalized block retrieved successfully!");
-                println!("⏱️  Time taken: {:.2?}", duration);
+    // Extract key information from blockInfo
+    let block_info = block_json.get("blockInfo");
 
-                // Extract key information from blockInfo
-                let block_info = block_json.get("blockInfo");
+    let block_hash = block_info
+        .and_then(|info| info.get("blockHash"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown");
 
-                let block_hash = block_info
-                    .and_then(|info| info.get("blockHash"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Unknown");
+    let block_number = block_info
+        .and_then(|info| info.get("blockNumber"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
 
-                let block_number = block_info
-                    .and_then(|info| info.get("blockNumber"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+    let timestamp = block_info
+        .and_then(|info| info.get("timestamp"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
 
-                let timestamp = block_info
-                    .and_then(|info| info.get("timestamp"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+    // Get deploy count from blockInfo (it's already calculated)
+    let deploy_count = block_info
+        .and_then(|info| info.get("deployCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
 
-                // Get deploy count from blockInfo (it's already calculated)
-                let deploy_count = block_info
-                    .and_then(|info| info.get("deployCount"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+    let shard_id = block_info
+        .and_then(|info| info.get("shardId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown");
 
-                let shard_id = block_info
-                    .and_then(|info| info.get("shardId"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Unknown");
+    let fault_tolerance = block_info
+        .and_then(|info| info.get("faultTolerance"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
 
-                let fault_tolerance = block_info
-                    .and_then(|info| info.get("faultTolerance"))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-
-                println!("🧱 Last Finalized Block Summary:");
-                println!("   📋 Block Number: {}", block_number);
-                println!("   🔗 Block Hash: {}", block_hash);
-                println!("   ⏰ Timestamp: {}", timestamp);
-                println!("   📦 Deploy Count: {}", deploy_count);
-                println!("   🔧 Shard ID: {}", shard_id);
-                println!("   ⚖️  Fault Tolerance: {:.6}", fault_tolerance);
-            } else {
-                println!(
-                    "❌ Failed to get last finalized block: HTTP {}",
-                    response.status()
-                );
-                println!("Error: {}", response.text().await?);
-            }
-        }
-        Err(e) => {
-            println!("❌ Connection failed!");
-            println!("Error: {}", e);
-            return Err(e.into());
-        }
-    }
+    println!(" Last Finalized Block Summary:");
+    println!(" Block Number: {block_number}");
+    println!(" Block Hash: {block_hash}");
+    println!(" Timestamp: {timestamp}");
+    println!(" Deploy Count: {deploy_count}");
+    println!(" Shard ID: {shard_id}");
+    println!(" Fault Tolerance: {fault_tolerance:.6}");
 
     Ok(())
 }
 
-pub async fn show_main_chain_command(
-    args: &ShowMainChainArgs,
-) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "🔗 Getting main chain blocks from {}:{}",
-        args.host, args.grpc_port
-    );
-    println!("📊 Depth: {} blocks", args.depth);
-
-    // Initialize the F1r3fly API client
-    let f1r3fly_api = F1r3flyApi::new(&args.private_key, &args.host, args.grpc_port);
+pub async fn show_main_chain_command(args: &ShowMainChainArgs) -> CliResult {
+    let f1r3fly_api = args.node.api()?;
+    println!(" Getting main chain blocks from {}", f1r3fly_api.endpoint());
+    println!(" Depth: {} blocks", args.depth);
 
     let start_time = Instant::now();
 
     match f1r3fly_api.show_main_chain(args.depth).await {
         Ok(blocks) => {
             let duration = start_time.elapsed();
-            println!("✅ Main chain blocks retrieved successfully!");
-            println!("⏱️  Time taken: {:.2?}", duration);
-            println!("📋 Found {} blocks in main chain", blocks.len());
+            println!(" Main chain blocks retrieved successfully!");
+            println!(" Time taken: {duration:.2?}");
+            println!(" Found {} blocks in main chain", blocks.len());
             println!();
 
             if blocks.is_empty() {
-                println!("🔍 No blocks found in main chain");
+                println!(" No blocks found in main chain");
             } else {
-                println!("🧱 Main Chain Blocks:");
+                println!(" Main Chain Blocks:");
                 for (index, block) in blocks.iter().enumerate() {
-                    println!("📦 Block #{}:", block.block_number);
-                    println!("   🔗 Hash: {}", block.block_hash);
+                    println!(" Block #{}:", block.block_number);
+                    println!(" Hash: {}", block.block_hash);
                     let sender_display = if block.sender.len() >= 16 {
                         format!("{}...", &block.sender[..16])
                     } else if block.sender.is_empty() {
@@ -977,161 +549,151 @@ pub async fn show_main_chain_command(
                     } else {
                         block.sender.clone()
                     };
-                    println!("   👤 Sender: {}", sender_display);
-                    println!("   ⏰ Timestamp: {}", block.timestamp);
-                    println!("   📦 Deploy Count: {}", block.deploy_count);
-                    println!("   ⚖️  Fault Tolerance: {:.6}", block.fault_tolerance);
+                    println!(" Sender: {sender_display}");
+                    println!(" Timestamp: {}", block.timestamp);
+                    println!(" Deploy Count: {}", block.deploy_count);
+                    println!(" Fault Tolerance: {:.6}", block.fault_tolerance);
                     if index < blocks.len() - 1 {
-                        println!("   ⬇️");
+                        println!(" ");
                     }
                 }
             }
         }
         Err(e) => {
-            println!("❌ Failed to get main chain blocks!");
-            println!("Error: {}", e);
-            return Err(e);
+            println!(" Failed to get main chain blocks!");
+            println!("Error: {e}");
+            return Err(e.into());
         }
     }
 
     Ok(())
 }
 
-pub async fn validator_status_command(
-    args: &ValidatorStatusArgs,
-) -> Result<(), Box<dyn std::error::Error>> {
-    println!("🔍 Checking validator status for: {}", args.public_key);
-
-    let f1r3fly_api = F1r3flyApi::new_readonly(&args.host, args.grpc_port);
-
-    println!("Observer grpc API at {}:{}", args.host, args.grpc_port);
+pub async fn validator_status_command(args: &ValidatorStatusArgs) -> CliResult {
+    println!(" Checking validator status for: {}", args.public_key);
 
     let start_time = Instant::now();
-
-    // Query 1: Get all bonds to check if validator is bonded
-    let bonds_query = include_str!("../../rho_examples/cli/bonds_query.rho");
-
-    // Query 2: Get active validators to check if validator is active
-    let active_query = include_str!("../../rho_examples/cli/active_validators.rho");
-
-    // Query 3: Get quarantine length for timing calculations
-    let quarantine_query = include_str!("../../rho_examples/cli/quarantine_length.rho");
-
-    // Use HTTP API for PoS contract queries (like bonds/network-consensus commands)
-    let client = reqwest::Client::new();
-    let http_url = format!("http://{}:{}/api/explore-deploy", args.host, args.http_port);
-    println!("Observer HTTP API at {}", http_url);
-
-    // Get main chain tip first to ensure consistent state reference
-    let main_chain = f1r3fly_api.show_main_chain(1).await?;
-    let tip_block = main_chain.first().ok_or("No blocks found in main chain")?;
-    let current_block = tip_block.block_number;
-    let tip_block_hash = &tip_block.block_hash;
-
-    // Execute all queries using explicit tip block hash for consistency
-    let (bonds_result, active_result, quarantine_result) = tokio::try_join!(
-        query_pos_http(&client, &http_url, &bonds_query),
-        query_pos_http(&client, &http_url, &active_query),
-        f1r3fly_api.exploratory_deploy(&quarantine_query, Some(tip_block_hash), false),
-    )?;
-
-    let duration = start_time.elapsed();
-
-    // Parse results using HTTP response format
-    let bonds_data = bonds_result;
-    let active_data = active_result;
-
-    // Parse quarantine length
-    let quarantine_length = quarantine_result.0.trim().parse::<i64>().map_err(|e| {
-        format!(
-            "Failed to parse quarantine length: '{}'. Error: {}",
-            quarantine_result.0, e
-        )
+    let node = args.node.node()?;
+    let (snapshot, blocks) = tokio::try_join!(fetch_pos_snapshot(&node), async {
+        Ok(node.recent_blocks(args.window).await?)
     })?;
 
-    println!("✅ Validator status retrieved successfully!");
-    println!("⏱️  Time taken: {:.2?}", duration);
+    println!(" Validator status retrieved successfully!");
+    println!(" Time taken: {:.2?}", start_time.elapsed());
     println!();
 
-    // Parse bonded validators from HTTP response
-    let bonded_validators = parse_validator_data(&bonds_data);
-    let active_validators = parse_validator_data(&active_data);
-
-    // Check bonded status
-    let is_bonded = bonded_validators.contains(&args.public_key);
-
-    if is_bonded {
-        println!("✅ BONDED: Validator is bonded to the network");
-
-        // Try to extract bond amount from JSON
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&bonds_data) {
-            if let Some(block) = json.get("block") {
-                if let Some(bonds) = block.get("bonds") {
-                    if let Some(bonds_array) = bonds.as_array() {
-                        for bond in bonds_array {
-                            if let Some(validator) = bond.get("validator").and_then(|v| v.as_str())
-                            {
-                                if validator == args.public_key {
-                                    if let Some(stake) = bond.get("stake").and_then(|s| s.as_i64())
-                                    {
-                                        println!("   Stake Amount: {}", stake);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+    let key = &args.public_key;
+    let pending_withdrawal = snapshot.pending_withdrawal(key);
+    match snapshot.stake(key) {
+        Some(stake) => {
+            println!(" BONDED: stake {stake}");
+            if snapshot.is_active(key) {
+                println!(" ACTIVE: participating in consensus");
+            } else if pending_withdrawal.is_some() {
+                println!(" NOT ACTIVE");
+            } else {
+                println!(
+                    " NOT ACTIVE: the active set is recomputed at each epoch boundary, \
+                     up to the shard's number of active validators"
+                );
             }
         }
-    } else {
-        println!("❌ NOT BONDED: Validator is not bonded to the network");
+        None => println!(" NOT BONDED"),
     }
-
-    // Check active status
-    let is_active = active_validators.contains(&args.public_key);
-    if is_active {
-        println!("✅ ACTIVE: Validator is actively participating in consensus");
-    } else if is_bonded {
-        println!("⏳ QUARANTINE: Validator is bonded but not yet active (in quarantine period)");
-    } else {
-        println!("❌ INACTIVE: Validator is not participating in consensus");
+    println!(
+        " {}",
+        authorship(key, args.window, &blocks, chrono::Utc::now())?
+    );
+    if let Some(quarantine_end) = pending_withdrawal {
+        println!(
+            " WITHDRAWAL REQUESTED: leaves the bond set at the next epoch boundary; \
+             stake and rewards are paid out at the first epoch boundary at or after block \
+             {quarantine_end}"
+        );
+    }
+    if let Some(withdrawal) = snapshot.withdrawal(key) {
+        println!(
+            " WITHDRAWING: stake {} and rewards are paid out at the first epoch boundary \
+             at or after block {}",
+            withdrawal.stake, withdrawal.quarantine_end
+        );
     }
 
     println!();
-    println!("📊 Summary:");
-    println!("   Public Key: {}", args.public_key);
-    println!("   Bonded: {}", if is_bonded { "✅ Yes" } else { "❌ No" });
-    println!("   Active: {}", if is_active { "✅ Yes" } else { "❌ No" });
-
-    if is_bonded && !is_active {
-        println!("   Status: ⏳ In quarantine period");
-        println!("   Quarantine Length: {} blocks", quarantine_length);
-        println!("   Current Block: {}", current_block);
-        println!("   Next: Wait for epoch transition to become active");
-    } else if is_active {
-        println!("   Status: ✅ Fully operational");
-    } else {
-        println!("   Status: ❌ Not participating");
-        println!("   Next: Bond validator to network first");
-    }
+    println!(" As of block: {} (last finalized)", snapshot.block_number);
 
     Ok(())
 }
 
-pub async fn epoch_info_command(args: &PosQueryArgs) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "🔍 Getting current epoch information from {}:{}",
-        args.host, args.grpc_port
-    );
+/// Whether `key` authored any of `blocks`, the node's top heights. Bonded and
+/// active say only that a validator may propose; this says whether it does.
+fn authorship(
+    key: &str,
+    requested: u32,
+    blocks: &[BlockSummary],
+    now: chrono::DateTime<chrono::Utc>,
+) -> CliResult<String> {
+    let (lowest, highest) = blocks
+        .iter()
+        .map(|block| block.number)
+        .fold(None, |span: Option<(i64, i64)>, n| {
+            Some(span.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))))
+        })
+        .ok_or("the node returned no recent blocks")?;
+    let served = highest - lowest + 1;
+    let mut window = format!("the last {served} heights (#{lowest}-#{highest})");
+    if served < i64::from(requested) {
+        window.push_str(&format!(
+            " (asked for {requested}; the node served {served})"
+        ));
+    }
 
-    let f1r3fly_api = F1r3flyApi::new_readonly(&args.host, args.grpc_port);
+    let authored: Vec<&BlockSummary> = blocks
+        .iter()
+        .filter(|block| block.sender.eq_ignore_ascii_case(key))
+        .collect();
+    let Some(latest) = authored.iter().max_by_key(|block| block.number) else {
+        return Ok(format!("NOT PROPOSING: no block in {window}"));
+    };
+    let heights: BTreeSet<i64> = authored.iter().map(|block| block.number).collect();
+    let stamped = chrono::DateTime::from_timestamp_millis(latest.timestamp)
+        .ok_or_else(|| format!("block {} has timestamp {}", latest.hash, latest.timestamp))?;
+    Ok(format!(
+        "PROPOSING: blocks at {} of {window}; latest #{}, {}, {}",
+        heights.len(),
+        latest.number,
+        crate::dag::model::age_string(now - stamped),
+        if latest.finalized {
+            "finalized"
+        } else {
+            "not yet finalized"
+        }
+    ))
+}
+
+pub async fn epoch_info_command(args: &ReadOnlyGrpcArgs) -> CliResult {
+    let f1r3fly_api = args.api()?;
+    println!(
+        " Getting current epoch information from {}",
+        f1r3fly_api.endpoint()
+    );
 
     let start_time = Instant::now();
 
     // Query epoch and quarantine lengths from PoS contract
-    let epoch_length_query = include_str!("../../rho_examples/cli/epoch_length.rho");
-    let quarantine_length_query = include_str!("../../rho_examples/cli/quarantine_length.rho");
+    let epoch_length_query = r#"new return, rl(`rho:registry:lookup`), poSCh in {
+ rl!(`rho:system:pos`, *poSCh) |
+ for(@(_, PoS) <- poSCh) {
+ @PoS!("getEpochLength", *return)
+ }
+ }"#;
+
+    let quarantine_length_query = r#"new return, rl(`rho:registry:lookup`), poSCh in {
+ rl!(`rho:system:pos`, *poSCh) |
+ for(@(_, PoS) <- poSCh) {
+ @PoS!("getQuarantineLength", *return)
+ }
+ }"#;
 
     // Get main chain tip first to ensure consistent state reference
     let main_chain = f1r3fly_api.show_main_chain(1).await?;
@@ -1139,30 +701,29 @@ pub async fn epoch_info_command(args: &PosQueryArgs) -> Result<(), Box<dyn std::
     let current_block = tip_block.block_number;
     let tip_block_hash = &tip_block.block_hash;
 
-    // Get epoch and quarantine data using explicit tip block hash for consistency
-    let (epoch_result, quarantine_result, recent_blocks) = tokio::try_join!(
-        f1r3fly_api.exploratory_deploy(&epoch_length_query, Some(tip_block_hash), false),
-        f1r3fly_api.exploratory_deploy(&quarantine_length_query, Some(tip_block_hash), false),
+    // Get epoch and quarantine data using explicit tip block hash for consistency.
+    // The node admits only `api-server.exploratory-deploy-max-concurrent` exploratory
+    // queries (default 1) and rejects the excess immediately instead of queueing it,
+    // so the two exploratory queries run in sequence. `show_main_chain` is not an
+    // exploratory query and holds no slot, so it stays parallel.
+    let (epoch_result, recent_blocks) = tokio::try_join!(
+        f1r3fly_api.exploratory_deploy(epoch_length_query, Some(tip_block_hash), false),
         f1r3fly_api.show_main_chain(5)
     )?;
+    let quarantine_result = f1r3fly_api
+        .exploratory_deploy(quarantine_length_query, Some(tip_block_hash), false)
+        .await?;
 
     let duration = start_time.elapsed();
 
-    // Parse epoch length from PoS contract result
-    let epoch_length = epoch_result.0.trim().parse::<i64>().map_err(|e| {
-        format!(
-            "Failed to parse epoch length from PoS contract: '{}'. Error: {}",
-            epoch_result.0, e
-        )
-    })?;
-
-    // Parse quarantine length from PoS contract result
-    let quarantine_length = quarantine_result.0.trim().parse::<i64>().map_err(|e| {
-        format!(
-            "Failed to parse quarantine length from PoS contract: '{}'. Error: {}",
-            quarantine_result.0, e
-        )
-    })?;
+    let length = |result: &crate::f1r3fly_api::ExploratoryResult, name: &str| -> CliResult<i64> {
+        let value = result.value()?;
+        value.as_i64().filter(|length| *length > 0).ok_or_else(|| {
+            format!("the PoS contract's {name} is not a positive integer: {value}").into()
+        })
+    };
+    let epoch_length = length(&epoch_result, "epoch length")?;
+    let quarantine_length = length(&quarantine_result, "quarantine length")?;
 
     // Calculate epoch information
     let current_epoch = current_block / epoch_length;
@@ -1171,60 +732,53 @@ pub async fn epoch_info_command(args: &PosQueryArgs) -> Result<(), Box<dyn std::
     let blocks_into_epoch = current_block - epoch_start_block;
     let blocks_remaining = epoch_length - blocks_into_epoch;
 
-    println!("✅ Epoch information retrieved successfully!");
-    println!("⏱️  Time taken: {:.2?}", duration);
+    println!(" Epoch information retrieved successfully!");
+    println!(" Time taken: {duration:.2?}");
     println!();
 
-    println!("📊 Current Epoch Status:");
-    println!("   Current Block: {}", current_block);
-    println!("   Current Epoch: {}", current_epoch);
-    println!("   Epoch Length: {} blocks", epoch_length);
-    println!("   Quarantine Length: {} blocks", quarantine_length);
+    println!(" Current Epoch Status:");
+    println!(" Current Block: {current_block}");
+    println!(" Current Epoch: {current_epoch}");
+    println!(" Epoch Length: {epoch_length} blocks");
+    println!(" Quarantine Length: {quarantine_length} blocks");
     println!();
 
-    println!("🎯 Epoch {} Details:", current_epoch);
-    println!("   Start Block: {}", epoch_start_block);
-    println!("   End Block: {}", epoch_end_block);
+    println!(" Epoch {current_epoch} Details:");
+    println!(" Start Block: {epoch_start_block}");
+    println!(" End Block: {epoch_end_block}");
     println!(
-        "   Progress: {}/{} blocks ({:.1}%)",
+        " Progress: {}/{} blocks ({:.1}%)",
         blocks_into_epoch,
         epoch_length,
         (blocks_into_epoch as f64 / epoch_length as f64) * 100.0
     );
-    println!("   Remaining: {} blocks", blocks_remaining);
+    println!(" Remaining: {blocks_remaining} blocks");
     println!();
 
     if blocks_remaining <= 100 {
-        println!(
-            "⚠️  Epoch transition approaching! ({} blocks remaining)",
-            blocks_remaining
-        );
+        println!(" Epoch transition approaching! ({blocks_remaining} blocks remaining)");
     } else if blocks_into_epoch <= 100 {
-        println!(
-            "🆕 Recently started new epoch! ({} blocks into epoch)",
-            blocks_into_epoch
-        );
+        println!(" Recently started new epoch! ({blocks_into_epoch} blocks into epoch)");
     }
 
-    println!("🔄 Next Epoch ({}):", current_epoch + 1);
-    println!("   Will start at block: {}", epoch_end_block + 1);
-    println!("   Estimated blocks until transition: {}", blocks_remaining);
+    println!(" Next Epoch ({}):", current_epoch + 1);
+    println!(" Will start at block: {}", epoch_end_block + 1);
+    println!(" Estimated blocks until transition: {blocks_remaining}");
 
     // Show recent block activity
     println!();
-    println!("📈 Recent Block Activity:");
-    for (_, block) in recent_blocks.iter().enumerate() {
+    println!(" Recent Block Activity:");
+    for block in recent_blocks.iter() {
         let block_epoch = block.block_number / epoch_length;
         let epoch_marker = if block_epoch != current_epoch {
-            format!(" (Epoch {})", block_epoch)
+            format!(" (Epoch {block_epoch})")
         } else {
             String::new()
         };
 
         println!(
-            "   Block {}: {} finalized{}",
-            block.block_number,
-            "✅", // All main chain blocks are considered finalized
+            " Block {}:  finalized{}",
+            block.block_number, // All main chain blocks are considered finalized
             epoch_marker
         );
     }
@@ -1232,270 +786,128 @@ pub async fn epoch_info_command(args: &PosQueryArgs) -> Result<(), Box<dyn std::
     Ok(())
 }
 
-pub async fn epoch_rewards_command(args: &PosQueryArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let http_port = args.http_port.unwrap_or(40453);
-    println!(
-        "🔍 Getting current epoch rewards from {}:{}",
-        args.host, http_port
-    );
+pub async fn epoch_rewards_command(args: &ReadOnlyHttpArgs) -> CliResult {
+    let node = args.node()?;
+    println!(" Getting current epoch rewards from {}", node.endpoint());
 
-    let rewards_query = include_str!("../../rho_examples/cli/get_current_epoch_rewards.rho");
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-    let http_url = format!("http://{}:{}/api/explore-deploy", args.host, http_port);
-
-     let start_time = Instant::now();
-
-    let body = serde_json::json!({ "term": rewards_query });
-    let response = client
-        .post(&http_url)
-        .json(&body)
-        .send()
-        .await?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        println!("❌ Failed to get epoch rewards!");
-        println!("Error: HTTP {} — {}", status, body);
-        return Err(format!("HTTP error: {}", status).into());
-    }
-
-    let response_json: serde_json::Value = response.json().await?;
-    let duration = start_time.elapsed();
-
-    println!("✅ Epoch rewards retrieved successfully!");
-    println!("⏱️  Time taken: {:.2?}", duration);
-
-    // Extract block info
-    if let Some(block) = response_json.get("block") {
-        let block_hash = block.get("blockHash").and_then(|v| v.as_str()).unwrap_or("unknown");
-        let block_number = block.get("blockNumber").and_then(|v| v.as_i64()).unwrap_or(0);
-        println!(
-            "📊 Block hash: {}, Block number: {}",
-            block_hash, block_number
-        );
-    }
-
-    // Parse rewards from ExprMap: { validator_pubkey: ExprInt { data: reward } }
-    println!();
-    if let Some(expr) = response_json.get("expr").and_then(|e| e.as_array()) {
-        if let Some(expr_map) = expr.first().and_then(|e| e.get("ExprMap")).and_then(|m| m.get("data")).and_then(|d| d.as_object()) {
-            println!("💰 Current Epoch Rewards ({} validators):", expr_map.len());
-            println!();
-
-            let mut entries: Vec<(&String, i64)> = expr_map
-                .iter()
-                .map(|(key, val)| {
-                    let reward = val
-                        .get("ExprInt")
-                        .and_then(|e| e.get("data"))
-                        .and_then(|d| d.as_i64())
-                        .unwrap_or(0);
-                    (key, reward)
-                })
-                .collect();
-            let total_rewards: i64 = entries.iter().map(|(_, r)| r).sum();
-            entries.sort_by(|a, b| b.1.cmp(&a.1));
-
-            for (key, reward) in &entries {
-                let short_key = if key.len() > 16 {
-                    format!("{}...{}", &key[..8], &key[key.len() - 8..])
-                } else {
-                    key.to_string()
-                };
-                println!("   {} : {}", short_key, reward);
-            }
-
-            println!();
-            println!("   Total: {}", total_rewards);
-        } else {
-            println!("💰 Current Epoch Rewards:");
-            println!("{}", serde_json::to_string_pretty(&response_json["expr"])?);
-        }
-    } else {
-        println!("No reward data returned");
-    }
-
-    Ok(())
-}
-
-
-// Helper function for HTTP PoS queries
-async fn query_pos_http(
-    client: &reqwest::Client,
-    url: &str,
-    query: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let body = serde_json::json!({
-        "term": query
-    });
-
-    let response = client
-        .post(url)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await?;
-
-    if response.status().is_success() {
-        let response_text = response.text().await?;
-        let response_json: serde_json::Value = serde_json::from_str(&response_text)?;
-
-        // Extract the actual result from the response
-        if let Some(block) = response_json.get("block") {
-            if let Some(result) = block.get("postBlockData") {
-                return Ok(result.to_string());
-            }
-        }
-
-        // Fallback to full response if structure is different
-        Ok(response_text)
-    } else {
-        Err(format!("HTTP error: {}", response.status()).into())
-    }
-}
-
-pub async fn network_consensus_command(
-    args: &PosQueryArgs,
-) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "🌐 Getting network-wide consensus overview from {}",
-        args.host
-    );
-
-    let f1r3fly_api = F1r3flyApi::new_readonly(&args.host, args.grpc_port);
+    let rewards_query = r#"new return, rl(`rho:registry:lookup`), poSCh in {
+ rl!(`rho:system:pos`, *poSCh) |
+ for(@(_, PoS) <- poSCh) {
+ @PoS!("getCurrentEpochRewards", *return)
+ }
+ }"#;
 
     let start_time = Instant::now();
-
-    // Get all validator info in parallel using HTTP API for PoS queries
-    let client = reqwest::Client::new();
-    let http_port = args.http_port.unwrap_or(40453);
-    let http_url = format!("http://{}:{}/api/explore-deploy", args.host, http_port);
-
-    println!("HTTP API at {}", http_url);
-
-    let bonds_query = include_str!("../../rho_examples/cli/bonds_query.rho");
-
-    let active_query = include_str!("../../rho_examples/cli/active_validators.rho");
-
-    let quarantine_query = include_str!("../../rho_examples/cli/quarantine_length.rho");
-
-    // Get main chain tip first to ensure consistent state reference
-    let main_chain = f1r3fly_api.show_main_chain(1).await?;
-    let tip_block = main_chain.first().ok_or("No blocks found in main chain")?;
-    let current_block = tip_block.block_number;
-    let tip_block_hash = &tip_block.block_hash;
-
-    let (bonds_result, active_result, quarantine_result) = tokio::try_join!(
-        query_pos_http(&client, &http_url, &bonds_query),
-        query_pos_http(&client, &http_url, &active_query),
-        f1r3fly_api.exploratory_deploy(&quarantine_query, Some(tip_block_hash), false),
-    )?;
-
+    let response = node.explore_deploy(rewards_query).await?;
     let duration = start_time.elapsed();
+    let rewards = response.value()?;
+    let rewards = rewards
+        .entries()
+        .ok_or_else(|| format!("the PoS contract's epoch rewards are not a map: {rewards}"))?;
+    let mut entries = rewards
+        .iter()
+        .map(|(key, reward)| {
+            let key = match key {
+                RhoValue::String(key) => key.to_string(),
+                other => other.to_string(),
+            };
+            Ok((key, reward.as_amount()?))
+        })
+        .collect::<crate::Result<Vec<_>>>()?;
+    let total_rewards: num_bigint::BigUint = entries.iter().map(|(_, r)| r).sum();
+    entries.sort_by(|a, b| b.1.cmp(&a.1));
 
-    println!("✅ Network consensus data retrieved successfully!");
-    println!("⏱️  Time taken: {:.2?}", duration);
+    println!(" Epoch rewards retrieved successfully!");
+    println!(" Time taken: {duration:.2?}");
+    println!(
+        " Block hash: {}, Block number: {}",
+        response.block.hash, response.block.number
+    );
+    println!();
+    println!(" Current Epoch Rewards ({} validators):", entries.len());
+    println!();
+    for (key, reward) in &entries {
+        println!(" {} : {reward}", abbreviate_key(key));
+    }
+    println!();
+    println!(" Total: {total_rewards}");
+
+    Ok(())
+}
+
+/// Read the PoS contract's validator bookkeeping through a read-only node's HTTP API.
+async fn fetch_pos_snapshot(node: &NodeHttp) -> CliResult<PosSnapshot> {
+    Ok(parse_pos_snapshot(
+        &node.explore_deploy(POS_SNAPSHOT_QUERY).await?,
+    )?)
+}
+
+fn abbreviate_key(key: &str) -> String {
+    if key.len() > 16 {
+        format!("{}...{}", &key[..8], &key[key.len() - 8..])
+    } else {
+        key.to_string()
+    }
+}
+
+pub async fn network_consensus_command(args: &ReadOnlyHttpArgs) -> CliResult {
+    let node = args.node()?;
+    println!(
+        " Getting network-wide consensus overview from {}",
+        node.endpoint()
+    );
+
+    let start_time = Instant::now();
+    let snapshot = fetch_pos_snapshot(&node).await?;
+
+    println!(" Network consensus data retrieved successfully!");
+    println!(" Time taken: {:.2?}", start_time.elapsed());
     println!();
 
-    // Parse and display network health
-    let bonds_data = bonds_result;
-    let active_data = active_result;
+    let total_bonded = snapshot.bonds.len();
+    let total_active = snapshot.active.len();
 
-    // Parse quarantine length
-    let quarantine_length = quarantine_result.0.trim().parse::<i64>().map_err(|e| {
-        format!(
-            "Failed to parse quarantine length: '{}'. Error: {}",
-            quarantine_result.0, e
-        )
-    })?;
-
-    // Parse validator data from HTTP response
-    let bonded_validators = parse_validator_data(&bonds_data);
-    let active_validators = parse_validator_data(&active_data);
-
-    let total_bonded = bonded_validators.len();
-    let total_active = active_validators.len();
-    let quarantine_count = total_bonded - total_active;
-
-    println!("📊 Network Consensus Health:");
-    println!("   Current Block: {}", current_block);
-    println!("   Total Bonded Validators: {}", total_bonded);
-    println!("   Active Validators: {}", total_active);
-    println!("   Validators in Quarantine: {}", quarantine_count);
-    println!("   Quarantine Length: {} blocks", quarantine_length);
+    println!(" Network Consensus Health:");
+    println!(" As of block: {} (last finalized)", snapshot.block_number);
+    println!(" Total Bonded Validators: {total_bonded}");
+    println!(" Active Validators: {total_active}");
+    println!(" Bonded, Not Active: {}", snapshot.inactive_bonds().count());
+    println!(
+        " Pending Withdrawals: {}",
+        snapshot.pending_withdrawals.len()
+    );
+    println!(" Withdrawing: {}", snapshot.withdrawals.len());
+    println!(
+        " Withdrawal Quarantine Length: {} blocks",
+        snapshot.quarantine_length
+    );
 
     let consensus_health = if total_active >= 3 {
-        "🟢 Healthy"
+        " Healthy"
     } else if total_active >= 1 {
-        "🟡 Limited"
+        " Limited"
     } else {
-        "🔴 Critical"
+        " Critical"
     };
 
-    println!("   Consensus Status: {}", consensus_health);
+    println!(" Consensus Status: {consensus_health}");
 
-    if total_active > 0 {
+    if total_bonded > 0 {
         let participation_rate = (total_active as f64 / total_bonded as f64) * 100.0;
-        println!("   Participation Rate: {:.1}%", participation_rate);
+        println!(" Participation Rate: {participation_rate:.1}%");
     }
 
     Ok(())
 }
 
-fn parse_validator_data(json_str: &str) -> Vec<String> {
-    // Parse JSON response from HTTP PoS query
-    let mut validators = Vec::new();
-
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(json_str) {
-        // Extract from the HTTP response structure: response.block.bonds[] or response.block (for active validators)
-        if let Some(block) = json.get("block") {
-            // For bonds data: extract from bonds array
-            if let Some(bonds) = block.get("bonds") {
-                if let Some(bonds_array) = bonds.as_array() {
-                    for bond in bonds_array {
-                        if let Some(validator) = bond.get("validator") {
-                            if let Some(validator_str) = validator.as_str() {
-                                validators.push(validator_str.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-
-            // For active validators data: might be in a different format
-            // The response structure may vary for getActiveValidators vs getBonds
-            if validators.is_empty() {
-                // Try to extract directly from block object or other possible structures
-                if let Some(obj) = block.as_object() {
-                    for (key, _value) in obj {
-                        // Public keys are typically 64-character hex strings
-                        if key.len() == 64 && key.chars().all(|c| c.is_ascii_hexdigit()) {
-                            validators.push(key.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    validators.sort();
-    validators.dedup();
-    validators
-}
-
-pub async fn get_blocks_by_height_command(
-    args: &GetBlocksByHeightArgs,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn get_blocks_by_height_command(args: &GetBlocksByHeightArgs) -> CliResult {
+    let f1r3fly_api = args.node.api()?;
     println!(
-        "🔗 Getting blocks by height range from {}:{}",
-        args.host, args.grpc_port
+        " Getting blocks by height range from {}",
+        f1r3fly_api.endpoint()
     );
     println!(
-        "📊 Block range: {} to {}",
+        " Block range: {} to {}",
         args.start_block_number, args.end_block_number
     );
 
@@ -1508,9 +920,6 @@ pub async fn get_blocks_by_height_command(
         return Err("Block numbers must be non-negative".into());
     }
 
-    // Initialize the F1r3fly API client
-    let f1r3fly_api = F1r3flyApi::new(&args.private_key, &args.host, args.grpc_port);
-
     let start_time = Instant::now();
 
     match f1r3fly_api
@@ -1519,18 +928,18 @@ pub async fn get_blocks_by_height_command(
     {
         Ok(blocks) => {
             let duration = start_time.elapsed();
-            println!("✅ Blocks retrieved successfully!");
-            println!("⏱️  Time taken: {:.2?}", duration);
-            println!("📋 Found {} blocks in height range", blocks.len());
+            println!(" Blocks retrieved successfully!");
+            println!(" Time taken: {duration:.2?}");
+            println!(" Found {} blocks in height range", blocks.len());
             println!();
 
             if blocks.is_empty() {
-                println!("🔍 No blocks found in the specified height range");
+                println!(" No blocks found in the specified height range");
             } else {
-                println!("🧱 Blocks by Height:");
+                println!(" Blocks by Height:");
                 for (index, block) in blocks.iter().enumerate() {
-                    println!("📦 Block #{}:", block.block_number);
-                    println!("   🔗 Hash: {}", block.block_hash);
+                    println!(" Block #{}:", block.block_number);
+                    println!(" Hash: {}", block.block_hash);
                     let sender_display = if block.sender.len() >= 16 {
                         format!("{}...", &block.sender[..16])
                     } else if block.sender.is_empty() {
@@ -1538,81 +947,59 @@ pub async fn get_blocks_by_height_command(
                     } else {
                         block.sender.clone()
                     };
-                    println!("   👤 Sender: {}", sender_display);
-                    println!("   ⏰ Timestamp: {}", block.timestamp);
-                    println!("   📦 Deploy Count: {}", block.deploy_count);
-                    println!("   ⚖️  Fault Tolerance: {:.6}", block.fault_tolerance);
+                    println!(" Sender: {sender_display}");
+                    println!(" Timestamp: {}", block.timestamp);
+                    println!(" Deploy Count: {}", block.deploy_count);
+                    println!(" Fault Tolerance: {:.6}", block.fault_tolerance);
                     if index < blocks.len() - 1 {
-                        println!("   ⬇️");
+                        println!(" ");
                     }
                 }
             }
         }
         Err(e) => {
-            println!("❌ Failed to get blocks by height!");
-            println!("Error: {}", e);
-            return Err(e);
+            println!(" Failed to get blocks by height!");
+            println!("Error: {e}");
+            return Err(e.into());
         }
     }
 
     Ok(())
 }
 
-/// Validates that when using -H with a remote host, --custom-ports must be specified
-fn validate_host_and_ports(host: &str, custom_ports: &Option<String>) -> Result<(), String> {
-    match (host, custom_ports) {
-        // Remote host without custom ports - ERROR
-        (h, None) if h != "localhost" && h != "127.0.0.1" => Err(format!(
-            "When using -H with remote host '{}', you must specify --custom-ports\n\
-                \n\
-                Remote hosts don't use standard F1r3fly ports. Specify the actual ports:\n\
-                \n\
-                Examples:\n\
-                  cargo run -- network-health -H {} --custom-ports \"8001,8002,9443\"\n\
-                  cargo run -- network-health -H {} --custom-ports \"7890\"\n\
-                \n\
-                For localhost, standard ports are assumed:\n\
-                  cargo run -- network-health -H localhost  (uses standard ports)\n\
-                  cargo run -- network-health              (uses localhost + standard ports)",
-            h, h, h
-        )),
-        // All other combinations are valid
-        _ => Ok(()),
-    }
-}
-
-pub async fn block_transfers_command(
-    args: &BlockTransfersArgs,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn block_transfers_command(args: &BlockTransfersArgs) -> CliResult {
     println!("Getting transfers from block: {}", args.block_hash);
 
-    let url = format!(
-        "http://{}:{}/api/block/{}",
-        args.host, args.port, args.block_hash
-    );
-    let client = reqwest::Client::new();
+    let node = args.node.node()?;
+    let path = format!("/api/block/{}", args.block_hash);
     let start_time = Instant::now();
 
-    let response = client.get(&url).send().await?;
+    let block_json = loop {
+        let block_json = node.get_json(&path).await?;
+        if transfers_reported(block_deploys(&block_json)?) {
+            break block_json;
+        }
+        if start_time.elapsed() >= std::time::Duration::from_secs(args.max_wait) {
+            return Err(format!(
+                "the node has not produced the transfer report for block {} within {}s; \
+                 only a read-only node attaches transfers, a validator never does",
+                args.block_hash, args.max_wait
+            )
+            .into());
+        }
+        tokio::time::sleep(TRANSFER_REPORT_POLL_INTERVAL).await;
+    };
     let duration = start_time.elapsed();
 
-    if !response.status().is_success() {
-        println!("Failed to get block: HTTP {}", response.status());
-        return Err(format!("HTTP {}", response.status()).into());
-    }
-
-    let block_json: serde_json::Value = response.json().await?;
-
     println!("Block retrieved successfully!");
-    println!("Time taken: {:.2?}", duration);
+    println!("Time taken: {duration:.2?}");
     println!();
 
-    // Extract block info
     let block_number = block_json
         .get("blockInfo")
         .and_then(|b| b.get("blockNumber"))
         .and_then(|n| n.as_i64())
-        .unwrap_or(0);
+        .ok_or("block response carries no blockInfo.blockNumber")?;
 
     let block_hash_display = if args.block_hash.len() > 16 {
         format!("{}...", &args.block_hash[..16])
@@ -1620,15 +1007,10 @@ pub async fn block_transfers_command(
         args.block_hash.clone()
     };
 
-    println!("Block #{} ({})", block_number, block_hash_display);
+    println!("Block #{block_number} ({block_hash_display})");
     println!();
 
-    // Extract deploys and their transfers
-    let deploys = block_json
-        .get("deploys")
-        .and_then(|d| d.as_array())
-        .map(|a| a.to_vec())
-        .unwrap_or_default();
+    let deploys = block_deploys(&block_json)?;
 
     let mut total_transfers = 0;
     let mut deploys_with_transfers = 0;
@@ -1644,8 +1026,7 @@ pub async fn block_transfers_command(
         let transfers = deploy
             .get("transfers")
             .and_then(|t| t.as_array())
-            .map(|a| a.to_vec())
-            .unwrap_or_default();
+            .ok_or_else(|| format!("deploy {sig}: transfers is not a list"))?;
 
         if transfers.is_empty() && !args.all_deploys {
             continue;
@@ -1664,7 +1045,7 @@ pub async fn block_transfers_command(
         println!("Deploy #{} (sig: {})", i + 1, sig_display);
 
         if transfers.is_empty() {
-            println!("   No transfers");
+            println!(" No transfers");
         } else {
             for (j, transfer) in transfers.iter().enumerate() {
                 total_transfers += 1;
@@ -1676,7 +1057,10 @@ pub async fn block_transfers_command(
                     .get("toAddr")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?");
-                let amount = transfer.get("amount").and_then(|v| v.as_i64()).unwrap_or(0);
+                let amount = transfer
+                    .get("amount")
+                    .and_then(crate::vault::json_reported_amount)
+                    .ok_or("invalid transfer amount")?;
                 let success = transfer
                     .get("success")
                     .and_then(|v| v.as_bool())
@@ -1695,14 +1079,14 @@ pub async fn block_transfers_command(
                 let status = if success {
                     "Success".to_string()
                 } else {
-                    format!("Failed: {}", fail_reason)
+                    format!("Failed: {fail_reason}")
                 };
 
-                println!("   Transfer #{}:", j + 1);
-                println!("      From:   {}", from);
-                println!("      To:     {}", to);
-                println!("      Amount: {}", amount);
-                println!("      Status: {}", status);
+                println!(" Transfer #{}:", j + 1);
+                println!(" From: {from}");
+                println!(" To: {to}");
+                println!(" Amount: {amount}");
+                println!(" Status: {status}");
             }
         }
         println!();
@@ -1710,13 +1094,110 @@ pub async fn block_transfers_command(
 
     // Summary
     println!("Summary:");
-    println!("   Total deploys in block: {}", deploys.len());
-    println!("   Deploys with transfers: {}", deploys_with_transfers);
-    println!("   Total transfers: {}", total_transfers);
+    println!(" Total deploys in block: {}", deploys.len());
+    println!(" Deploys with transfers: {deploys_with_transfers}");
+    println!(" Total transfers: {total_transfers}");
     if total_transfers > 0 {
-        println!("   Successful: {}", successful_transfers);
-        println!("   Failed: {}", failed_transfers);
+        println!(" Successful: {successful_transfers}");
+        println!(" Failed: {failed_transfers}");
     }
 
     Ok(())
+}
+
+const TRANSFER_REPORT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn block_deploys(block_json: &serde_json::Value) -> Result<&[serde_json::Value], String> {
+    block_json
+        .get("deploys")
+        .and_then(|d| d.as_array())
+        .map(Vec::as_slice)
+        .ok_or_else(|| "block response carries no deploys list".to_string())
+}
+
+/// The node attaches `transfers` to every deploy once it has the block's report.
+/// A read while its reporter is busy omits the field, which means "not known
+/// yet", never "no transfers".
+fn transfers_reported(deploys: &[serde_json::Value]) -> bool {
+    deploys
+        .iter()
+        .all(|deploy| deploy.get("transfers").is_some())
+}
+
+#[cfg(test)]
+mod block_transfers_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_deploy_without_transfers_means_the_report_is_pending() {
+        let block = json!({"deploys": [{"sig": "a", "transfers": []}, {"sig": "b"}]});
+        assert!(!transfers_reported(block_deploys(&block).unwrap()));
+    }
+
+    #[test]
+    fn every_deploy_carrying_transfers_means_the_report_is_ready() {
+        let block =
+            json!({"deploys": [{"sig": "a", "transfers": []}, {"sig": "b", "transfers": []}]});
+        assert!(transfers_reported(block_deploys(&block).unwrap()));
+        assert!(transfers_reported(
+            block_deploys(&json!({"deploys": []})).unwrap()
+        ));
+    }
+
+    #[test]
+    fn a_block_without_a_deploys_list_is_an_error() {
+        assert!(block_deploys(&json!({"blockInfo": {}})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod authorship_tests {
+    use super::*;
+
+    const NOW_MS: i64 = 1_800_000_000_000;
+
+    fn block(number: i64, sender: &str, seconds_ago: i64, finalized: bool) -> BlockSummary {
+        BlockSummary {
+            hash: format!("{sender}{number}"),
+            number,
+            sender: sender.to_string(),
+            timestamp: NOW_MS - seconds_ago * 1000,
+            finalized,
+        }
+    }
+
+    fn line(key: &str, requested: u32, blocks: &[BlockSummary]) -> String {
+        let now = chrono::DateTime::from_timestamp_millis(NOW_MS).unwrap();
+        authorship(key, requested, blocks, now).unwrap()
+    }
+
+    #[test]
+    fn authored_heights_are_counted_once_and_the_latest_is_described() {
+        let blocks = [
+            block(10, "04ab", 30, true),
+            block(10, "04AB", 29, true),
+            block(10, "04cd", 30, true),
+            block(11, "04cd", 20, false),
+            block(12, "04ab", 4, false),
+        ];
+        assert_eq!(
+            line("04aB", 3, &blocks),
+            "PROPOSING: blocks at 2 of the last 3 heights (#10-#12); latest #12, 4s ago, \
+             not yet finalized"
+        );
+        assert!(line("04ab", 1, &[block(12, "04ab", -5, false)]).contains("latest #12, 5s ahead,"));
+    }
+
+    #[test]
+    fn a_silent_key_and_a_short_window_are_both_stated() {
+        let blocks = [block(40, "04cd", 9, true), block(41, "04cd", 3, false)];
+        assert_eq!(
+            line("04ab", 50, &blocks),
+            "NOT PROPOSING: no block in the last 2 heights (#40-#41) \
+             (asked for 50; the node served 2)"
+        );
+        let now = chrono::DateTime::from_timestamp_millis(NOW_MS).unwrap();
+        assert!(authorship("04ab", 50, &[], now).is_err());
+    }
 }

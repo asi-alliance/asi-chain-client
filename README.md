@@ -1,923 +1,114 @@
-# F1r3fly Node CLI
+# ASI Chain Node CLI
 
-A Rust crate for interacting with F1r3fly nodes — usable as both a **library** and a **CLI tool**.
+Rust library and CLI for ASI Chain's Rust nodes, maintained as a fork of
+[F1R3FLY-io/rust-client](https://github.com/F1R3FLY-io/rust-client).
 
-## Using as a Library
+This synchronization starts from upstream v0.2.9 and preserves ASI native-token
+behavior using the current system-vault ABI. Read the [ASI migration guide](docs/asi-migration.md)
+before upgrading from 0.1.1: the library API and endpoint flags have changed.
+Consumer gitlinks must be updated separately after adapting their callers.
 
-Add `node_cli` as a dependency with `default-features = false` to avoid pulling in CLI dependencies (`clap`, `ratatui`, `crossterm`):
+## Branches and testnet builds
 
-```toml
-[dependencies]
-node_cli = { git = "https://github.com/F1R3FLY-io/rust-client.git", default-features = false }
-```
+Branch roles verified on 2026-11-03:
 
-### Library Modules
+| Branch | Role |
+|---|---|
+| `dev` | Active ASI integration and development base. [PR #3](https://github.com/asi-alliance/asi-chain-client/pull/3) merged here as `40f2a9408040252dd23761cd06adb9f1407ef228`, preserving the reviewed ASI runtime integration `77cbdc8`. |
+| `main` | Release line, currently upstream v0.2.9. Promotion of the ASI integration from dev is a separate maintainer decision; the Release workflow runs on main. |
+| `asi-main` | Historical ASI 0.1.1 line; still the GitHub default during the transition. Select dev explicitly for current development. |
+| `asi-dev` | Older separate ASI line with unique OpenSSL/target configuration; preserve it for review, but do not use it as the current integration baseline. |
 
-| Module | Description |
-|--------|-------------|
-| `connection_manager` | High-level async API for deploying Rholang code, querying state, and managing node connections |
-| `vault` | Native token transfer and balance operations (`transfer()`, `get_address()`) |
-| `registry` | Cryptographic functions for `rho:registry:insertSigned:secp256k1` |
-| `rholang_helpers` | Parsing Rholang expression responses into plain JSON |
-| `signing` | Deploy data signing (Blake2b-256 + secp256k1 ECDSA) |
-| `http_client` | HTTP-based client for F1r3node API endpoints |
-| `f1r3fly_api` | Low-level gRPC client (deploy, propose, exploratory-deploy, is-finalized) |
-| `utils` | Cryptographic utilities (key derivation, vault address generation) |
-
-### Quick Start
-
-```rust
-use node_cli::connection_manager::{ConnectionConfig, F1r3flyConnectionManager};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Configure from environment variables (FIREFLY_HOST, FIREFLY_GRPC_PORT,
-    // FIREFLY_HTTP_PORT, FIREFLY_PRIVATE_KEY)
-    let manager = F1r3flyConnectionManager::from_env()?;
-
-    // Or configure explicitly
-    let config = ConnectionConfig::new(
-        "localhost".to_string(),
-        40401,
-        40403,
-        "your_private_key_hex".to_string(),
-    );
-    let manager = F1r3flyConnectionManager::new(config);
-
-    // Read-only query
-    let result = manager.query(r#"new x in { x!(1 + 1) }"#).await?;
-
-    // Deploy and wait for finalization
-    let (deploy_id, block_hash) = manager
-        .deploy_and_wait(r#"new x in { x!("hello") }"#, 60, 20)
-        .await?;
-
-    // Transfer native tokens (amount in dust; 1 token = 100,000,000 dust)
-    let transfer = manager
-        .transfer("1111recipient_address_here", 100_000_000)
-        .await?;
-
-    Ok(())
-}
-```
-
-### Re-exports
-
-The crate re-exports commonly used types at the root:
-
-```rust
-use node_cli::{ConnectionConfig, ConnectionError, F1r3flyConnectionManager, TransferResult, DUST_FACTOR};
-```
-
-## CLI Usage
-
-The CLI is enabled by default. Build and run with:
-
-### Prerequisites
-
-- [Running Node](https://github.com/F1R3FLY-io/f1r3fly/tree/rust/dev?tab=readme-ov-file#running)
-
-> **Note:** The commands in this CLI work out of the box with the Docker setup found in the [f1r3node Docker README](https://github.com/F1R3FLY-io/f1r3node/blob/main/docker/README.md). The default ports and configuration align with the standard F1r3fly Docker deployment.
-
-## Building
+Clone the active integration explicitly:
 
 ```bash
-cargo build
+git clone --branch dev https://github.com/asi-alliance/asi-chain-client.git
+cd asi-chain-client
 ```
 
-## Library Usage
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and release promotion.
 
-This crate can be used as a library (`node_cli`) for programmatic access to F1r3fly nodes. The `ConnectionConfig::from_env()` method reads configuration from environment variables:
+## Quick Start
+
+Node endpoints are URLs: `http://` is plaintext, `https://` is TLS (add `--ca-cert <PEM>` to trust a private CA; it is refused if any endpoint of the command is `http://`). An HTTP endpoint may carry a base path, such as `https://proxy.example/node1`; a gRPC endpoint may not. `--connect-timeout` (default 10) and `--timeout` (default 30) bound, in seconds, connecting and each request. Commands default to a node's own ports, gRPC `http://localhost:40401` and HTTP `http://localhost:40403`, except `propose` (internal gRPC, `http://localhost:40402`) and commands that need a read-only node, which require the endpoint flag. Every setting can also come from an environment variable or a named profile in a config file; see [Configuration](docs/configuration.md). The examples below target the system-integration single-host Docker shard.
+
+```bash
+# Build
+cargo build --release --locked
+
+# Check node status and native token info
+cargo run --release -- status --http http://localhost:40413
+
+# Deploy to validator1 and wait for the result, also polling the read-only observer
+cargo run --release -- deploy-and-wait -f contract.rho \
+  --grpc http://localhost:40412 --http http://localhost:40413 \
+  --observer http://localhost:40453
+
+# Read-only query
+cargo run --release -- exploratory-deploy -f query.rho --grpc http://localhost:40452
+
+# Query native token metadata from on-chain contract
+cargo run --release -- exploratory-deploy -f rho_examples/query_token_metadata.rho --grpc http://localhost:40452
+```
+
+## Local development
+
+Commands that sign need a key. It is never a flag value: pass `--private-key-file <PATH>` (env `FIREFLY_PRIVATE_KEY_FILE`), a file holding the key's hex that group and others cannot read, or set `FIREFLY_PRIVATE_KEY` to the hex. With neither, the command exits with an error.
+
+```bash
+node_cli generate-key-pair --save --output-dir ~/.keys    # private_key.hex, mode 0600
+export FIREFLY_PRIVATE_KEY_FILE=~/.keys/private_key.hex
+```
+
+Local dev/test Docker setups fund a well-known development key, which ships in
+those Docker configs — take it from the node setup you are running against
+(`.env.node` in system-integration, `docker/.env` in f1r3node-rust) rather than
+from here. Never reuse a key from a README against anything real.
+
+## Documentation
+
+### Commands
+- [deploy](docs/commands/deploy.md) -- submit Rholang code to the blockchain
+- [deploy-and-wait](docs/commands/deploy-and-wait.md) -- deploy, wait for finalization, read result
+- [exploratory-deploy](docs/commands/exploratory-deploy.md) -- read-only Rholang execution
+- [estimate-cost](docs/commands/estimate-cost.md) -- estimate phlogiston cost before deploying
+- [get-deploy](docs/commands/get-deploy.md) -- get deploy execution details
+- [deploy-status](docs/commands/deploy-status.md) -- canonical finalization status of a deploy signature
+- [get-data](docs/commands/get-data.md) -- read deploy result data
+- [propose](docs/commands/propose.md) -- manually propose a block
+- [is-finalized](docs/commands/is-finalized.md) -- check block finalization
+- [transfer](docs/commands/transfer.md) -- transfer native tokens
+- [Node inspection](docs/commands/inspection.md) -- status, blocks, bonds, balance, etc.
+- [Key management](docs/commands/keys.md) -- generate keys, addresses
+- [Configuration](docs/configuration.md) -- config file profiles, environment variables, signing keys, `config show`
+- [Advanced](docs/commands/advanced.md) -- load-test, watch-events, dag, bond-validator, unbond-validator, PoS queries
+
+### Guides
+- [Bonding a validator](docs/guides/bonding-a-validator.md) -- fund, bond, activate, unbond, payout
+
+### Library
+- [Getting started](docs/library/getting-started.md) -- ConnectionManager API, config, examples
+- [Events](docs/library/events.md) -- WebSocket deploy finalization
+- [Architecture](docs/architecture.md) -- module structure, deploy flow, node endpoints
+
+### Testing
+- [Testing guide](docs/testing.md) -- unit tests, and the integration suite that runs against a shard it creates
+
+## Environment Variables
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `FIREFLY_PRIVATE_KEY` | Yes | — | Private key for signing deploys (64 hex chars) |
-| `FIREFLY_HOST` | No | `localhost` | Node hostname |
-| `FIREFLY_GRPC_PORT` | No | `40401` | gRPC port for deploy/propose |
-| `FIREFLY_HTTP_PORT` | No | `40403` | HTTP port for status/query |
-| `FIREFLY_DEPLOY_TIMEOUT` | No | `180` | Max seconds to wait for deploy inclusion in a block |
-
-See [`.env.example`](.env.example) for a template.
-
-## CLI Usage
-
-The CLI provides the following commands for interacting with F1r3fly nodes:
-
-### Deploy
-
-Deploy Rholang code to a F1r3fly node.
-
-```bash
-# Using default values (localhost:40412 with default private key)
-cargo run -- deploy -f ./rho_examples/stdout.rho
-
-# With custom parameters
-cargo run -- deploy -f ./rho_examples/stdout.rho --private-key YOUR_PRIVATE_KEY -H node.example.com --grpc-port 40412
-
-# With bigger phlo limit
-cargo run -- deploy -f ./rho_examples/stdout.rho -b
-```
-
-### Propose
-
-Propose a block to the F1r3fly network.
-
-```bash
-# Using default values
-cargo run -- propose
-
-# With custom parameters
-cargo run -- propose --private-key YOUR_PRIVATE_KEY -H node.example.com --grpc-port 40412
-```
-
-### Full Deploy
-
-Deploy Rholang code and propose a block in one operation.
-
-```bash
-# Using default values
-cargo run -- full-deploy -f ./rho_examples/stdout.rho
-
-# With custom parameters
-cargo run -- full-deploy -f ./rho_examples/stdout.rho --private-key YOUR_PRIVATE_KEY -H node.example.com --grpc-port 40412
-
-# With bigger phlo limit
-cargo run -- full-deploy -f ./rho_examples/stdout.rho -b
-```
-
-### Deploy and Wait
-
-The `deploy-and-wait` command deploys Rholang code and waits for the transaction to be included in a block and finalized.
-
-```bash
-# Using default values
-cargo run -- deploy-and-wait -f ./rho_examples/stdout.rho
-
-# With custom parameters
-cargo run -- deploy-and-wait -f ./rho_examples/stdout.rho --max-wait 600 --check-interval 10
-```
-
-### Get Deploy Information
-
-The `get-deploy` command retrieves comprehensive information about a deploy by its ID.
-
-```bash
-# Basic usage
-cargo run -- get-deploy -d "3045022100abc..."
-
-# Different output formats
-cargo run -- get-deploy -d "3045022100abc..." --format summary
-cargo run -- get-deploy -d "3045022100abc..." --format json
-cargo run -- get-deploy -d "3045022100abc..." --format pretty --verbose
-
-# Custom node connection
-cargo run -- get-deploy -d "3045022100abc..." -H validator2.local --http-port 40423
-```
-
-Available output formats:
-- `pretty` (default): Human-readable formatted output with emojis
-- `summary`: One-line status summary
-- `json`: Raw JSON response for scripting
-
-### Is Finalized
-
-Check if a block is finalized, with automatic retries.
-
-```bash
-# Using default values (retry every 5 seconds, up to 12 times)
-cargo run -- is-finalized -b BLOCK_HASH
-
-# With custom parameters
-cargo run -- is-finalized -b BLOCK_HASH --private-key YOUR_PRIVATE_KEY -H node.example.com --grpc-port 40412
-
-# With custom retry settings
-cargo run -- is-finalized -b BLOCK_HASH -m 20 -r 3  # Retry every 3 seconds, up to 20 times
-```
-
-### Exploratory Deploy
-
-Execute Rholang code without committing it to the blockchain. This is useful for read-only operations or when working with nodes in read-only mode.
-
-```bash
-# Using default values (latest state)
-cargo run -- exploratory-deploy -f ./rho_examples/stdout.rho
-
-# With custom parameters
-cargo run -- exploratory-deploy -f ./rho_examples/stdout.rho --private-key YOUR_PRIVATE_KEY -H node.example.com --grpc-port 40412
-
-# Execute at a specific block
-cargo run -- exploratory-deploy -f ./rho_examples/stdout.rho --block-hash BLOCK_HASH
-
-# Using pre-state hash instead of post-state hash
-cargo run -- exploratory-deploy -f ./rho_examples/stdout.rho --block-hash BLOCK_HASH --use-pre-state
-```
-
-### Generate Public Key
-
-Generate a public key from a given private key.
-
-```bash
-# Using default private key
-cargo run -- generate-public-key
-
-# Provide your own private key
-cargo run -- generate-public-key --private-key YOUR_PRIVATE_KEY
-
-# Generate compressed format public key
-cargo run -- generate-public-key --private-key YOUR_PRIVATE_KEY --compressed
-```
-
-### Generate Key Pair
-
-Generate a new secp256k1 private/public key pair.
-
-```bash
-# Generate a new key pair and display on screen
-cargo run -- generate-key-pair
-
-# Generate a key pair with compressed public key
-cargo run -- generate-key-pair --compressed
-
-# Generate a key pair and save to files
-cargo run -- generate-key-pair --save
-
-# Save to a specific directory
-cargo run -- generate-key-pair --save --output-dir /path/to/keys
-```
-
-### Generate address
-
-Generate an address from a public key. You can either provide a public key directly or use a private key (from which the public key will be derived).
-
-```bash
-# Using default private key
-cargo run -- generate-vault-address
-
-# Provide your own private key
-cargo run -- generate-vault-address --private-key YOUR_PRIVATE_KEY
-
-# Provide a public key directly
-cargo run -- generate-vault-address --public-key YOUR_PUBLIC_KEY
-```
-
-### Get Node ID
-
-Extract the F1R3FLY node ID from a TLS private key file or certificate file. The node ID is a 40-character hexadecimal string derived from the Keccak-256 hash of the TLS public key (removing the '04' prefix).
-
-```bash
-# Extract node ID from TLS private key file (hex format)
-cargo run -- get-node-id --key-file /path/to/node.key.pem
-
-# Extract node ID from TLS certificate file (hex format) - recommended for distribution
-cargo run -- get-node-id --cert-file /path/to/node.certificate.pem
-
-# Extract node ID and generate RNode URL format
-cargo run -- get-node-id --cert-file /path/to/node.certificate.pem --format rnode-url
-
-# Generate RNode URL with custom host and ports
-cargo run -- get-node-id --cert-file /path/to/node.certificate.pem --format rnode-url --host mynode.com --protocol-port 40400 --discovery-port 40404
-```
-
-**Input options:**
-- `--key-file`: Path to TLS private key file (node.key.pem)
-- `--cert-file`: Path to TLS certificate file (node.certificate.pem) - use this when distributing to clients
-
-**Output formats:**
-- `hex` (default): Returns just the 40-character node ID
-- `rnode-url`: Returns both the node ID and a complete RNode URL for network connections
-
-### Watch Blocks
-
-Monitor real-time block events from a F1r3fly node via WebSocket. This command connects to the node's `/ws/events` endpoint and streams block creation, validation, and finalization events with detailed information including deploy IDs. Automatically reconnects on disconnect (10 retries every 10 seconds by default).
-
-```bash
-# Watch all block events (created, added, and finalized)
-cargo run -- watch-blocks
-
-# Watch from remote node
-cargo run -- watch-blocks -H node.example.com --http-port 40403
-
-# Filter to show only created blocks
-cargo run -- watch-blocks --filter created
-
-# Filter to show only added blocks (validated and added to DAG)
-cargo run -- watch-blocks --filter added
-
-# Filter to show only finalized blocks
-cargo run -- watch-blocks --filter finalized
-
-# Retry reconnection forever until manually killed (Ctrl+C)
-cargo run -- watch-blocks --retry-forever
-```
-
-**Features:**
-- Human-readable formatted output with emojis
-- Shows block hash, creator, sequence number, parents count, and deploy IDs for created/added blocks
-- Shows block hash for finalized blocks
-- Automatic reconnection on disconnect (10 attempts by default, or infinite with `--retry-forever`)
-- 10 second intervals between reconnection attempts
-- Real-time event statistics on exit (counts created, added, and finalized events)
-
-**Event Types:**
-- `created` - New block proposed by a validator (includes all block details and deploy IDs)
-- `added` - Block validated and added to the DAG (includes all block details and deploy IDs)
-- `finalized` - Block reached finalized status (shows block hash)
-
-**Options:**
-- `-H, --host <HOST>` - Node hostname (default: localhost)
-- `--http-port <PORT>` - HTTP port for WebSocket (default: 40403)
-- `-f, --filter <TYPE>` - Show only specific event type (created/added/finalized)
-- `--retry-forever` - Keep trying to reconnect indefinitely until manually killed (Ctrl+C)
-
-
-### Transfer 
-
-Transfer tokens between addresses. The command waits for the deploy to be included in a block and finalized, providing full confirmation of the transfer.
-
-Transfer ASI token as default.
-
-```bash
-# Basic transfer from default wallet 
-cargo run -- transfer --to-address 111127RX5ZgiAdRaQy4AWy57RdvAAckdELReEBxzvWYVvdnR32PiHA --amount 100
-
-# Transfer 1000 of custom token from default wallet 
-cargo run -- transfer --to-address 1111La6tHaCtGjRiv4wkffbTAAjGyMsVhzSUNzQxH1jjZH9jtEi3M --amount 1000 
-
-# Transfer with custom private key
-cargo run -- transfer --to-address 111127RX5ZgiAdRaQy4AWy57RdvAAckdELReEBxzvWYVvdnR32PiHA --amount 100 --private-key <YOUR_PRIVATE_KEY>
-
-# Transfer and auto-propose a block
-cargo run -- transfer --to-address 111127RX5ZgiAdRaQy4AWy57RdvAAckdELReEBxzvWYVvdnR32PiHA --amount 100 --propose true
-
-# Transfer with custom wait settings
-cargo run -- transfer --to-address 1111La6tHaCtGjRiv4wkffbTAAjGyMsVhzSUNzQxH1jjZH9jtEi3M --amount 1000 --max-wait 600 --check-interval 10 
-
-# Transfer with standard phlo limit (not recommended - may run out of gas)
-cargo run -- transfer --to-address 111127RX5ZgiAdRaQy4AWy57RdvAAckdELReEBxzvWYVvdnR32PiHA --amount 100 --bigger-phlo false
-
-# Transfer to custom node
-cargo run -- transfer --to-address 111127RX5ZgiAdRaQy4AWy57RdvAAckdELReEBxzvWYVvdnR32PiHA --amount 100 -H node.example.com --grpc-port 40412 --http-port 40413
-
-# Transfer to custom node with custom observer
-cargo run -- transfer --to-address 1111LAd2PWaHsw84gxarNx99YVK2aZhCThhrPsWTV7cs1BPcvHftP --observer-host <ENTER_OBSERVER_HOST> --observer-grpc-port 40402 --amount 100 --private-key <ENTER_YOUR_PRIVATE_KEY> -H <ENTER_NODE_HOST> --grpc-port 40402 --http-port 40403
-```
-
-**Note**: The transfer command uses a high phlo limit by default (`--bigger-phlo true`) because transfer contracts require more computational resources than simple deployments. This helps prevent "out of phlogistons" errors.
-
-### Transfer deploy
-
-Transfer tokens between addresses. The command automatically derives the sender address from the private key and deploys a transfer contract, without waiting functionality.
-
-```bash
-# Basic Transfer deploy from default wallet 
-cargo run -- transfer-deploy --to-address 111127RX5ZgiAdRaQy4AWy57RdvAAckdELReEBxzvWYVvdnR32PiHA --amount 100 
-```
-
-## Node Inspection Commands
-
-The CLI provides several commands for inspecting and monitoring F1r3fly nodes using HTTP endpoints:
-
-### Status
-
-Get node status and peer information.
-
-```bash
-# Get status from default node (localhost:40413)
-cargo run -- status
-
-# Get status from custom node
-cargo run -- status -H node.example.com --http-port 40413
-```
-
-### Blocks
-
-Get recent blocks or specific block information.
-
-```bash
-# Get 5 recent blocks (default)
-cargo run -- blocks
-
-# Get 10 recent blocks
-cargo run -- blocks -n 10
-
-# Get specific block by hash
-cargo run -- blocks --block-hash BLOCK_HASH_HERE
-
-# Get blocks from custom node
-cargo run -- blocks -H node.example.com --http-port 40413 -n 3
-```
-
-### Block Transfers
-
-Get transfer information from a specific block. This command extracts and displays all native REV transfers that were executed within a block's deploys.
-
-```bash
-# Get transfers from a specific block
-cargo run -- block-transfers BLOCK_HASH
-
-# Show all deploys (including those without transfers)
-cargo run -- block-transfers BLOCK_HASH --all-deploys
-
-# From a custom node
-cargo run -- block-transfers BLOCK_HASH -H node.example.com -p 40403
-```
-
-### Bonds
-
-Get current validator bonds from the PoS contract.
-
-```bash
-# Get validator bonds (uses HTTP port for explore-deploy endpoint)
-cargo run -- bonds
-
-# Get bonds from custom node
-cargo run -- bonds -H node.example.com --http-port 40453
-```
-
-### Active Validators
-
-Get active validators from the PoS contract.
-
-```bash
-# Get active validators (uses HTTP port for explore-deploy endpoint)
-cargo run -- active-validators
-
-# Get active validators from custom node
-cargo run -- active-validators -H node.example.com --http-port 40413
-```
-
-### Wallet Balance
-
-Check wallet balance for a specific address. Checks for ASI token as default.
-
-```bash
-# Check wallet balance for an address (requires read-only node on port 40452)
-cargo run -- wallet-balance --address 1111AtahZeefej4tvVR6ti9TJtv8yxLebT31SCEVDCKMNikBk5r3g
-
-# Check wallet balance for custom token
-cargo run -- wallet-balance --address 1111AtahZeefej4tvVR6ti9TJtv8yxLebT31SCEVDCKMNikBk5r3g 
-
-# Check balance from custom node (uses gRPC, requires read-only node)
-cargo run -- wallet-balance -a 1111AtahZeefej4tvVR6ti9TJtv8yxLebT31SCEVDCKMNikBk5r3g -H node.example.com --grpc-port 40452
-```
-
-### Bond Status
-
-Check if a validator is bonded by public key.
-
-```bash
-# Check bond status for a public key
-cargo run -- bond-status --public-key "04ffc016579a68050d655d55df4e09f04605164543e257c8e6df10361e6068a5336588e9b355ea859c5ab4285a5ef0efdf62bc28b80320ce99e26bb1607b3ad93d"
-
-# Check from custom node (uses HTTP port like other inspection commands)
-cargo run -- bond-status -k "PUBLIC_KEY_HERE" -H node.example.com --http-port 40413
-```
-
-### Metrics
-
-Get node metrics for monitoring.
-
-```bash
-# Get node metrics (filtered to show key metrics)
-cargo run -- metrics
-
-# Get metrics from custom node
-cargo run -- metrics -H node.example.com --http-port 40413
-```
-
-### Last Finalized Block
-
-Get the last finalized block from the node.
-
-```bash
-# Get last finalized block from default node (localhost:40413)
-cargo run -- last-finalized-block
-
-# Get last finalized block from custom node
-cargo run -- last-finalized-block -H node.example.com --http-port 40413
-```
-
-### Show Main Chain
-
-Get blocks from the main chain in sequential order.
-
-```bash
-# Get last 10 blocks from main chain (default depth)
-cargo run -- show-main-chain
-
-# Get specific number of blocks from main chain
-cargo run -- show-main-chain -d 5
-
-# Get main chain blocks from custom node
-cargo run -- show-main-chain -H node.example.com --grpc-port 40412 -d 20
-
-# Use custom private key for authentication
-cargo run -- show-main-chain --private-key YOUR_PRIVATE_KEY
-```
-
-### Get Blocks by Height
-
-Get blocks within a specific height range from the blockchain.
-
-```bash
-# Get blocks between height 100 and 105 (inclusive)
-cargo run -- get-blocks-by-height -s 100 -e 105
-
-# Get blocks from custom node
-cargo run -- get-blocks-by-height -s 50 -e 75 -H node.example.com --grpc-port 40412
-
-# Use custom private key for authentication
-cargo run -- get-blocks-by-height -s 1 -e 10 --private-key YOUR_PRIVATE_KEY
-
-# Get a single block by height (start and end the same)
-cargo run -- get-blocks-by-height -s 42 -e 42
-```
-
-**Parameters:**
-- `-s, --start-block-number`: Start block number (inclusive)
-- `-e, --end-block-number`: End block number (inclusive)
-- `-H, --host`: Node hostname (default: localhost)
-- `-g, --grpc-port`: gRPC port (default: 40412)
-- `--private-key`: Private key for gRPC authentication
-
-**Note:** The command validates that start block number ≤ end block number and both are non-negative.
-
-## Dynamic Validator Addition Commands
-
-The CLI provides commands for dynamically adding validators to a running F1r3fly network, based on the procedures outlined in the `add-validator-dynamically.md` guide.
-
-### Bond Validator
-
-Deploy a bonding transaction to add a new validator to the network. The command waits for the deploy to be included in a block and finalized, similar to `deploy-and-wait`. **Requires specifying which validator to bond via private key.**
-
-```bash
-# Bond Validator_4 node as validator (1000 stake amount)
-cargo run -- bond-validator --stake 1000 --private-key 5ff3514bf79a7d18e8dd974c699678ba63b7762ce8d78c532346e52f0ad219cd
-
-# Deploy bonding transaction and propose block immediately  
-cargo run -- bond-validator --stake 1000 --private-key 5ff3514bf79a7d18e8dd974c699678ba63b7762ce8d78c532346e52f0ad219cd --propose true
-
-# Deploy bonding transaction and wait for finalization (with custom timeouts)
-cargo run -- bond-validator --stake 1000 --private-key 5ff3514bf79a7d18e8dd974c699678ba63b7762ce8d78c532346e52f0ad219cd --max-wait 600 --check-interval 10 
-
-# Bond validator on custom node
-cargo run -- bond-validator --stake 1000 --private-key YOUR_VALIDATOR_PRIVATE_KEY -H node.example.com --grpc-port 40412 --http-port 40413
-
-```
-
-
-### Network Health
-
-Check the health and connectivity of multiple nodes in your F1r3fly shard. Supports recursive peer discovery to map network topology and detailed peer information.
-
-**Local Development (Single Host):**
-```bash
-# Check standard F1r3fly shard ports (bootstrap, validator1, validator2, observer)
-cargo run -- network-health
-
-# Check localhost with explicit host flag (same as above)
-cargo run -- network-health -H localhost
-
-# Check network health with custom additional ports (e.g., after adding validator3)
-cargo run -- network-health --custom-ports "60503"
-
-# Check only custom ports (disable standard ports)
-cargo run -- network-health --standard-ports false --custom-ports "60503,70503"
-```
-
-**Recursive Peer Discovery:**
-```bash
-# Recursively discover all peers in the network (max 20 unique peers by default)
-cargo run -- network-health -H localhost --recursive
-
-# Discover all peers with no limit
-cargo run -- network-health -H localhost --recursive --max-peers -1
-
-# Discover up to 50 unique peers
-cargo run -- network-health -H localhost --recursive --max-peers 50
-
-# Recursive discovery with verbose output (detailed peer information)
-cargo run -- network-health -H localhost --recursive --verbose
-
-# Show HTTP requests and responses for debugging
-cargo run -- network-health -H localhost --recursive --debug
-
-# Combine all options for comprehensive network analysis
-cargo run -- network-health -H localhost --recursive --max-peers 100 --verbose --debug
-```
-
-**Multi-Host / Remote Networks:**
-```bash
-# For remote hosts, you MUST specify --custom-ports (no standard port assumptions)
-cargo run -- network-health -H testnet.example.com --custom-ports "8001,8002,9443"
-
-# Single remote node
-cargo run -- network-health -H validator.net --custom-ports "7890"
-
-# Recursive discovery on remote network
-cargo run -- network-health -H validator.net --custom-ports "7890" --recursive --max-peers 50
-
-# Different hosts require separate commands
-cargo run -- network-health -H host1.com --custom-ports "8001"
-cargo run -- network-health -H host2.com --custom-ports "8002"
-cargo run -- network-health -H host3.com --custom-ports "9443"
-```
-
-**Features:**
-- **Standard Mode**: Queries specified nodes and displays basic health status
-- **Recursive Mode**: Automatically discovers peers from each node and adds them to discovery queue (BFS traversal)
-- **Verbose Output**: Shows detailed peer information including connection status and network statistics
-- **Debug Mode**: Displays HTTP requests and responses for troubleshooting
-
-**Peer Statistics (Recursive Mode):**
-- Total healthy nodes discovered
-- Total peer count
-- Average peers per node
-- Min/max peers (with `--verbose`)
-- Connected peer ratio (with `--verbose`)
-
-**Note:** Remote hosts don't use standard F1r3fly ports (40403, 40413, etc.). You must explicitly specify the actual ports in use with `--custom-ports` to avoid connection failures.
-
-### Epoch Info
-
-Get current epoch information including epoch length, quarantine length, and transition timing.
-
-```bash
-# Get epoch information (uses default observer port 40452)
-cargo run -- epoch-info
-
-# Get epoch info from custom observer node
-cargo run -- epoch-info -H node.example.com --grpc-port 40452 --http-port 40453
-```
-
-### Validator Status
-
-Check the detailed status of a specific validator (bonded, active, or quarantine state).
-
-```bash
-# Check validator4 status (replace with actual public key)
-cargo run -- validator-status -k 04d26c6103d7269773b943d7a9c456f9eb227e0d8b1fe30bccee4fca963f4446e3385d99f6386317f2c1ad36b9e6b0d5f97bb0a0041f05781c60a5ebca124a251d
-
-# Check validator status on custom observer node
-cargo run -- validator-status -k YOUR_VALIDATOR_PUBLIC_KEY -H node.example.com --grpc-port 40452 --http-port 40453
-```
-
-### Epoch Rewards
-
-Get current epoch rewards information from the PoS contract.
-
-```bash
-# Get epoch rewards (uses default observer port 40452)
-cargo run -- epoch-rewards
-
-# Get epoch rewards from custom observer node
-cargo run -- epoch-rewards -H node.example.com --grpc-port 40452
-```
-
-### Network Consensus
-
-Get network-wide consensus health overview including validator participation rates.
-
-```bash
-# Get network consensus overview (uses default observer port 40452)
-cargo run -- network-consensus
-
-# Get consensus overview from custom observer node
-cargo run -- network-consensus -H node.example.com --grpc-port 40452 --http-port 40453
-```
-
-## Testing
-
-See [scripts/README.md](scripts/README.md) for documentation on:
-- **Smoke Tests** - Comprehensive test suite validating 30+ CLI commands
-- **Load Tests** - Performance testing with transfer finalization tracking
-- **Important notes** on consensus issues with repeated test runs
-
-## Command Line Options
-
-### Deploy and Full-Deploy Commands
-
-- `-f, --file <FILE>`: Path to the Rholang file to deploy (required)
-- `--private-key <PRIVATE_KEY>`: Private key in hex format
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--grpc-port <PORT>`: gRPC port number (default: 40412)
-- `-b, --bigger-phlo`: Use bigger phlo limit
-
-### Deploy-and-Wait Command
-
-- `-f, --file <FILE>`: Path to the Rholang file to deploy (required)
-- `--private-key <PRIVATE_KEY>`: Private key in hex format
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--grpc-port <PORT>`: gRPC port number for deploy (default: 40412)
-- `--http-port <HTTP_PORT>`: HTTP port number for deploy status checks (default: 40413)
-- `-b, --bigger-phlo`: Use bigger phlo limit
-- `--max-wait <MAX_WAIT>`: Maximum total wait time in seconds (default: 300)
-- `--check-interval <CHECK_INTERVAL>`: Check interval in seconds (default: 5)
-
-### Get-Deploy Command
-
-- `-d, --deploy-id <DEPLOY_ID>`: Deploy ID to retrieve (required)
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--http-port <HTTP_PORT>`: HTTP port number for API queries (default: 40413)
-- `-f, --format <FORMAT>`: Output format: "pretty" (default), "summary", or "json"
-- `--verbose`: Show additional deploy details (signature, etc.)
-
-### Propose Command
-
-- `--private-key <PRIVATE_KEY>`: Private key in hex format
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--grpc-port <PORT>`: gRPC port number (default: 40412)
-
-### Is-Finalized Command
-
-- `-b, --block-hash <BLOCK_HASH>`: Block hash to check (required)
-- `--private-key <PRIVATE_KEY>`: Private key in hex format
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--grpc-port <PORT>`: gRPC port number (default: 40412)
-- `-m, --max-attempts <MAX_ATTEMPTS>`: Maximum number of retry attempts (default: 12)
-- `-r, --retry-delay <RETRY_DELAY>`: Delay between retries in seconds (default: 5)
-
-### Exploratory-Deploy Command
-
-- `-f, --file <FILE>`: Path to the Rholang file to execute (required)
-- `--private-key <PRIVATE_KEY>`: Private key in hex format
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--grpc-port <PORT>`: gRPC port number (default: 40412)
-- `-b, --block-hash <BLOCK_HASH>`: Optional block hash to use as reference
-- `-u, --use-pre-state`: Use pre-state hash instead of post-state hash
-
-### Generate-Public-Key Command
-
-- `--private-key <PRIVATE_KEY>`: Private key in hex format
-- `-c, --compressed`: Output public key in compressed format (shorter)
-
-### Generate-Key-Pair Command
-
-- `-c, --compressed`: Output public key in compressed format (shorter)
-- `-s, --save`: Save keys to files instead of displaying them
-- `-o, --output-dir <DIR>`: Output directory for saved keys (default: current directory)
-
-### Get-Node-ID Command
-
-- `-k, --key-file <KEY_FILE>`: Path to the TLS private key file (node.key.pem) (mutually exclusive with --cert-file)
-- `-c, --cert-file <CERT_FILE>`: Path to the TLS certificate file (node.certificate.pem) (mutually exclusive with --key-file)
-- `-f, --format <FORMAT>`: Output format: "hex" (default) or "rnode-url"
-- `-H, --host <HOST>`: Node hostname for rnode-url format (default: "localhost")
-- `--protocol-port <PROTOCOL_PORT>`: Protocol port for rnode-url format (default: 40400)
-- `--discovery-port <DISCOVERY_PORT>`: Discovery port for rnode-url format (default: 40404)
-
-**Note:** Either `--key-file` or `--cert-file` must be provided. Use `--cert-file` when distributing to clients to avoid exposing private keys.
-
-### Status Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--http-port <PORT>`: HTTP port number (default: 40413)
-
-### Blocks Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--http-port <PORT>`: HTTP port number (default: 40413)
-- `-n, --number <NUMBER>`: Number of recent blocks to fetch (default: 5)
-- `-b, --block-hash <BLOCK_HASH>`: Specific block hash to fetch (optional)
-
-### Block-Transfers Command
-
-- `-b, --block-hash <BLOCK_HASH>`: Block hash to get transfers from (required)
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `-p, --port <PORT>`: HTTP port number (default: 40403)
-- `--all-deploys`: Show all deploys, not just those with transfers (default: false)
-
-### Bonds Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--http-port <PORT>`: HTTP port number (default: 40413)
-
-### Active-Validators Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--http-port <PORT>`: HTTP port number (default: 40413)
-
-### Wallet-Balance Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--grpc-port <PORT>`: gRPC port number (default: 40452, requires read-only node)
-- `-a, --address <ADDRESS>`: Wallet address to check balance for (required)
-
-### Bond-Status Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--http-port <PORT>`: HTTP port number (default: 40413)
-- `-k, --public-key <PUBLIC_KEY>`: Public key to check bond status for (required)
-
-### Metrics Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--http-port <PORT>`: HTTP port number (default: 40413)
-
-### Last-Finalized-Block Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--http-port <PORT>`: HTTP port number (default: 40413)
-
-### Show-Main-Chain Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--grpc-port <PORT>`: gRPC port number (default: 40412)
-- `-d, --depth <DEPTH>`: Number of blocks to fetch from main chain (default: 10)
-- `--private-key <PRIVATE_KEY>`: Private key in hex format (required for gRPC)
-
-### Get-Blocks-By-Height Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--grpc-port <PORT>`: gRPC port number (default: 40412)
-- `-s, --start-block-number <START>`: Start block number (inclusive)
-- `-e, --end-block-number <END>`: End block number (inclusive)
-- `--private-key <PRIVATE_KEY>`: Private key in hex format (required for gRPC)
-
-### Bond-Validator Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--grpc-port <PORT>`: gRPC port number for deploy (default: 40412)
-- `--http-port <HTTP_PORT>`: HTTP port number for deploy status checks (default: 40413)
-- `-s, --stake <STAKE>`: Stake amount for the validator (required)
-- `--private-key <PRIVATE_KEY>`: Private key for signing the deploy - determines which validator gets bonded (required)
-- `--propose <PROPOSE>`: Also propose a block after bonding (default: false)
-- `--max-wait <MAX_WAIT>`: Maximum total wait time in seconds for deploy finalization (default: 300)
-- `--check-interval <CHECK_INTERVAL>`: Check interval in seconds for deploy status (default: 5)
-
-### Network-Health Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `-s, --standard-ports <STANDARD_PORTS>`: Check standard F1r3fly shard ports (default: true)
-- `-c, --custom-ports <CUSTOM_PORTS>`: Additional custom ports to check (comma-separated)
-- `-r, --recursive`: Enable recursive peer discovery to find all peers in the network (default: false)
-- `-n, --max-peers <MAX_PEERS>`: Maximum number of unique peers to discover; -1 or 0 means no limit (default: 20)
-- `-v, --verbose`: Print more details about the results, including peer statistics and min/max values (default: false)
-- `--debug`: Print underlying HTTP requests and responses for troubleshooting (default: false)
-
-### Transfer Command 
-
-- `-t, --to-address <TO_ADDRESS>`: Recipient address (required)
-- `-a, --amount <AMOUNT>`: Amount of token to transfer (required)
-- `--private-key <PRIVATE_KEY>`: Private key for signing the transfer (hex format)
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--grpc-port <PORT>`: gRPC port number for deploy (default: 40412)
-- `--http-port <HTTP_PORT>`: HTTP port number for deploy status checks (default: 40413)
-- `-b, --bigger-phlo`: Use bigger phlo limit (default: true, recommended for transfers)
-- `--propose <PROPOSE>`: Also propose a block after transfer (default: false)
-- `--max-wait <MAX_WAIT>`: Maximum total wait time in seconds for deploy finalization (default: 300)
-- `--check-interval <CHECK_INTERVAL>`: Check interval in seconds for deploy status (default: 5)
-
-### Transfer Deploy
-
-- `-t, --to-address <TO_ADDRESS>`: Recipient address (required)
-- `-a, --amount <AMOUNT>`: Amount of token to transfer (required)
-- `--private-key <PRIVATE_KEY>`: Private key for signing the transfer (hex format)
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `--grpc-port <PORT>`: gRPC port number for deploy (default: 40412)
-- `--http-port <HTTP_PORT>`: HTTP port number for deploy status checks (default: 40413)
-- `-b, --bigger-phlo`: Use bigger phlo limit (default: true, recommended for transfers)
-
-### Epoch-Info Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `-p, --grpc-port <PORT>`: gRPC port number (default: 40452 for observer node)
-- `--http-port <HTTP_PORT>`: HTTP port for explore-deploy queries (default: 40453)
-
-### Epoch-Rewards Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `-p, --grpc-port <PORT>`: gRPC port number (default: 40452 for observer node)
-- `--http-port <HTTP_PORT>`: HTTP port for explore-deploy queries (default: 40453)
-
-### Validator-Status Command
-
-- `-k, --public-key <PUBLIC_KEY>`: Validator public key to check (hex format, required)
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `-p, --grpc-port <PORT>`: gRPC port number (default: 40452 for observer node)
-- `--http-port <HTTP_PORT>`: HTTP port for explore-deploy queries (default: 40453)
-
-### Network-Consensus Command
-
-- `-H, --host <HOST>`: Host address (default: "localhost")
-- `-p, --grpc-port <PORT>`: gRPC port number (default: 40452 for observer node)
-- `--http-port <HTTP_PORT>`: HTTP port for explore-deploy queries (default: 40453)
-
-## Feature Flags
-
-| Feature | Default | Description |
-|---------|---------|-------------|
-| `cli` | Yes | Enables CLI binary and dependencies (`clap`, `ratatui`, `crossterm`) |
-
-To build library-only (no CLI dependencies):
-
-```bash
-cargo check --no-default-features
-cargo test --no-default-features --lib
-```
-
----
-
-## License
-
-This project is licensed under the Apache License 2.0. See [LICENSE](LICENSE) file for details.
+| `FIREFLY_PRIVATE_KEY_FILE` | One of these two | -- | File holding the signing key's hex; refused if group or others can read it |
+| `FIREFLY_PRIVATE_KEY` | One of these two | -- | Signing key (64 hex chars) |
+| `FIREFLY_GRPC_URL` | No | `http://localhost:40401` | Deploy node's gRPC endpoint |
+| `FIREFLY_HTTP_URL` | No | `http://localhost:40403` | Deploy node's HTTP endpoint |
+| `FIREFLY_OBSERVER_URL` | No | none | HTTP endpoint of a second node polled for the deploy's verdict; without it, only the deploy node is polled |
+| `FIREFLY_CA_CERT` | No | none | PEM file of the certificate authorities trusted for every `https://` endpoint, in place of the bundled public roots |
+| `FIREFLY_CONNECT_TIMEOUT` | No | `10` | Seconds a connection may take to establish (at least 1) |
+| `FIREFLY_REQUEST_TIMEOUT` | No | `30` | Seconds a single request may take (at least 1) |
+| `FIREFLY_FINALIZATION_TIMEOUT` | No | `90` | Max seconds to wait for a deploy to finalize |
+| `FIREFLY_SHARD_ID` | No | `root` | Shard deploys are signed for: the node's `casper.shard-name` |
+
+The library's `ConnectionConfig::from_env` reads these, and fails if both key variables are set. The CLI reads the same variables as fallbacks for its flags (except `FIREFLY_FINALIZATION_TIMEOUT`), also refuses a key file together with `FIREFLY_PRIVATE_KEY`, and adds `FIREFLY_INTERNAL_GRPC_URL`, `FIREFLY_READONLY_GRPC_URL`, `FIREFLY_READONLY_HTTP_URL`, `FIREFLY_CONFIG` and `FIREFLY_PROFILE`; see [Configuration](docs/configuration.md).
+
+An unset variable takes its default; a set but malformed one, such as a URL without an `http` or `https` scheme, is an error. So is `FIREFLY_CA_CERT` with any `http://` endpoint, and any removed variable (`FIREFLY_HOST`, `FIREFLY_GRPC_PORT`, `FIREFLY_HTTP_PORT`, `FIREFLY_OBSERVER_HOST`, `FIREFLY_OBSERVER_GRPC_PORT`, `FIREFLY_OBSERVER_HTTP_PORT`); the error names its replacement.

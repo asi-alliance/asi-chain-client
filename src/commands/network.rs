@@ -1,54 +1,77 @@
 use crate::args::*;
-use crate::f1r3fly_api::{DeployInfo, DeployStatus, ProposeResult, F1r3flyApi};
-use crate::utils::output::{CompressedDeployStatus, DeployCompressedInfo, FinalizeStatus};
+use crate::commands::CliResult;
+use crate::connection_manager::{ConnectionConfig, F1r3flyConnectionManager};
+use crate::f1r3fly_api::{DeployResult, ProposeResult};
+use crate::pos::{build_bond_rholang, parse_pos_call_result, WITHDRAW_RHOLANG};
+use crate::signing_key::SigningKey;
 use std::fs;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-/// Calculates the expiration timestamp from CLI arguments.
-/// Returns 0 if no expiration is specified.
-fn calculate_expiration_timestamp(expiration: Option<i64>, expires_in: Option<u64>) -> i64 {
-    if let Some(exp_ts) = expiration {
-        exp_ts
-    } else if let Some(duration_secs) = expires_in {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("Failed to get system time")
-            .as_millis() as i64;
-        now + (duration_secs as i64 * 1000)
-    } else {
-        0 // No expiration
+fn build_config(
+    wait: &DeployWaitArgs,
+    key: SigningKey,
+    check_interval: u64,
+) -> CliResult<ConnectionConfig> {
+    let transport = &wait.node.transport;
+    let mut config = ConnectionConfig::new(
+        transport.apply(&wait.node.grpc)?,
+        transport.apply(&wait.node.http)?,
+        key,
+    );
+    if let Some(observer) = &wait.observer {
+        config = config.with_observer(transport.apply(observer)?);
+    }
+    config.finalization_timeout_secs = wait.max_wait as u32;
+    config.poll_interval_secs = check_interval;
+    config.shard_id = wait.deploy.shard_id.clone();
+    Ok(config)
+}
+
+fn connect(
+    wait: &DeployWaitArgs,
+    key: &KeyArgs,
+    check_interval: u64,
+) -> CliResult<F1r3flyConnectionManager> {
+    Ok(F1r3flyConnectionManager::new(build_config(
+        wait,
+        key.load()?,
+        check_interval,
+    )?)?)
+}
+
+/// Propose a block on the deploy node, reporting rather than failing: the
+/// deploy has already finalized by the time this runs.
+async fn propose_after(manager: &F1r3flyConnectionManager) {
+    match manager.api().propose().await {
+        Ok(ProposeResult::Proposed(hash)) => println!("Block proposed: {hash}"),
+        Ok(ProposeResult::Skipped(reason)) => println!("Propose skipped: {reason}"),
+        Err(e) => println!("Propose failed: {e}"),
     }
 }
 
-pub async fn exploratory_deploy_command(
-    args: &ExploratoryDeployArgs,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn exploratory_deploy_command(args: &ExploratoryDeployArgs) -> CliResult {
     // Read the Rholang code from file
-    println!("📄 Reading Rholang from: {}", args.file.display());
+    println!(" Reading Rholang from: {}", args.file.display());
     let rholang_code =
-        fs::read_to_string(&args.file).map_err(|e| format!("Failed to read file: {}", e))?;
-    println!("📊 Code size: {} bytes", rholang_code.len());
+        fs::read_to_string(&args.file).map_err(|e| format!("Failed to read file: {e}"))?;
+    println!(" Code size: {} bytes", rholang_code.len());
 
-    // Initialize the F1r3fly API client
-    println!(
-        "🔌 Connecting to F1r3fly node at {}:{}",
-        args.host, args.grpc_port
-    );
-    let f1r3fly_api = F1r3flyApi::new(&args.private_key, &args.host, args.grpc_port);
+    let f1r3fly_api = args.node.api()?;
+    println!(" Connecting to F1r3fly node at {}", f1r3fly_api.endpoint());
 
     // Execute the exploratory deployment
-    println!("🚀 Executing Rholang code (exploratory deploy)...");
+    println!(" Executing Rholang code (exploratory deploy)...");
 
     // Display block hash if provided
     if let Some(block_hash) = &args.block_hash {
-        println!("🧱 Using block hash: {}", block_hash);
+        println!(" Using block hash: {block_hash}");
     }
 
     // Display state hash preference
     if args.use_pre_state {
-        println!("🔍 Using pre-state hash");
+        println!(" Using pre-state hash");
     } else {
-        println!("🔍 Using post-state hash");
+        println!(" Using post-state hash");
     }
 
     let start_time = Instant::now();
@@ -61,190 +84,148 @@ pub async fn exploratory_deploy_command(
         )
         .await
     {
-        Ok((result, block_info)) => {
+        Ok(result) => {
             let duration = start_time.elapsed();
-            println!("✅ Execution successful!");
-            println!("⏱️  Time taken: {:.2?}", duration);
-            println!("🧱 {}", block_info);
-            println!("📊 Result:");
-            println!("{}", result);
+            println!("Execution successful!");
+            println!("Cost:    {} phlogiston", result.cost);
+            println!("Time:    {duration:.2?}");
+            println!(
+                "Block hash: {}, Block number: {}",
+                result.block.hash, result.block.number
+            );
+            if result.data.is_empty() {
+                println!("Result: (none)");
+            } else {
+                println!("Result:");
+                for par in &result.data {
+                    println!("{}", super::show(par));
+                }
+            }
         }
         Err(e) => {
-            println!("❌ Execution failed!");
-            println!("Error: {}", e);
-            return Err(e);
+            println!("Execution failed!");
+            println!("Error: {e}");
+            return Err(e.into());
         }
     }
 
     Ok(())
 }
 
-pub async fn deploy_command(args: &DeployArgs) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn estimate_cost_command(args: &EstimateCostArgs) -> CliResult {
+    let rholang_code =
+        fs::read_to_string(&args.file).map_err(|e| format!("Failed to read file: {e}"))?;
+
+    let deployer_hex = match &args.deployer {
+        Some(deployer) => Some(deployer.clone()),
+        None => args
+            .key
+            .load_optional()?
+            .map(|key| hex::encode(key.public_key().serialize_uncompressed())),
+    };
+
+    if deployer_hex.is_none() {
+        eprintln!(
+            " Warning: no deployer identity supplied. The estimate may be significantly \
+             lower than the real cost for identity-dependent terms (e.g. vault transfers). \
+             Pass --deployer <PUBKEY>, or a signing key with --private-key-file or \
+             FIREFLY_PRIVATE_KEY, to fix this."
+        );
+    }
+
+    let response = args
+        .node
+        .node()?
+        .estimate_cost(
+            &rholang_code,
+            deployer_hex.as_deref(),
+            args.block_hash.as_deref(),
+        )
+        .await?;
+
+    println!("{response}");
+
+    Ok(())
+}
+
+pub async fn deploy_command(args: &DeployArgs) -> CliResult {
     // Read the Rholang code from file
     println!("Reading Rholang from: {}", args.file.display());
     let rholang_code =
-        fs::read_to_string(&args.file).map_err(|e| format!("Failed to read file: {}", e))?;
+        fs::read_to_string(&args.file).map_err(|e| format!("Failed to read file: {e}"))?;
     println!("Code size: {} bytes", rholang_code.len());
 
-    // Initialize the F1r3fly API client
-    println!(
-        "🔌 Connecting to F1r3fly node at {}:{}",
-        args.host, args.grpc_port
-    );
-    let f1r3fly_api = F1r3flyApi::new(&args.private_key, &args.host, args.grpc_port);
-
-    let phlo_limit = if args.bigger_phlo {
-        "5,000,000,000"
-    } else {
-        "50,000"
-    };
-    println!("Using phlo limit: {}", phlo_limit);
-
-    // Calculate expiration timestamp
-    let expiration_timestamp = calculate_expiration_timestamp(args.expiration, args.expires_in);
-    if expiration_timestamp > 0 {
-        println!("Deploy expiration: {} ms", expiration_timestamp);
+    let f1r3fly_api = args
+        .node
+        .api()?
+        .with_signing_key(&args.key.load()?)
+        .with_shard_id(&args.deploy.shard_id);
+    println!("Connecting to F1r3fly node at {}", f1r3fly_api.endpoint());
+    let options = args.deploy.options(args.phlo_limit);
+    println!("Using phlo limit: {}", options.phlo_limit);
+    if let Some(expiration) = options.expiration {
+        println!("Deploy expiration: {expiration} ms");
     }
 
     // Deploy the Rholang code
     println!("Deploying Rholang code...");
     let start_time = Instant::now();
 
-    match f1r3fly_api
-        .deploy(
-            &rholang_code,
-            args.bigger_phlo,
-            "rholang",
-            expiration_timestamp,
-        )
-        .await
-    {
+    match f1r3fly_api.deploy(&rholang_code, &options).await {
         Ok(deploy_id) => {
             let duration = start_time.elapsed();
             println!("Deployment successful!");
-            println!("Time taken: {:.2?}", duration);
-            println!("Deploy ID: {}", deploy_id);
+            println!("Time taken: {duration:.2?}");
+            println!("Deploy ID: {deploy_id}");
         }
         Err(e) => {
             println!("Deployment failed!");
-            println!("Error: {}", e);
-            return Err(e);
+            println!("Error: {e}");
+            return Err(e.into());
         }
     }
 
     Ok(())
 }
 
-pub async fn propose_command(args: &ProposeArgs) -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize the F1r3fly API client
-    println!(
-        "🔌 Connecting to F1r3fly node at {}:{}",
-        args.host, args.grpc_port
-    );
-    let f1r3fly_api = F1r3flyApi::new(&args.private_key, &args.host, args.grpc_port);
+pub async fn propose_command(args: &ProposeArgs) -> CliResult {
+    let f1r3fly_api = args.api()?;
+    println!(" Connecting to F1r3fly node at {}", f1r3fly_api.endpoint());
 
     // Propose a block
-    println!("📦 Proposing a new block...");
+    println!(" Proposing a new block...");
     let start_time = Instant::now();
 
     match f1r3fly_api.propose().await {
         Ok(ProposeResult::Proposed(block_hash)) => {
             let duration = start_time.elapsed();
-            println!("✅ Block proposed successfully!");
-            println!("🧱 Block hash: {}", block_hash);
-            println!("⏱️  Time taken: {:.2?}", duration);
+            println!(" Block proposed successfully!");
+            println!(" Block hash: {block_hash}");
+            println!(" Time taken: {duration:.2?}");
         }
         Ok(ProposeResult::Skipped(reason)) => {
             let duration = start_time.elapsed();
-            println!("⚠️ Proposal was skipped: {}", reason);
-            println!("⏱️  Time taken: {:.2?}", duration);
+            println!(" Proposal was skipped: {reason}");
+            println!(" Time taken: {duration:.2?}");
         }
         Err(e) => {
-            println!("❌ Block proposal failed!");
-            println!("Error: {}", e);
-            return Err(e);
+            println!(" Block proposal failed!");
+            println!("Error: {e}");
+            return Err(e.into());
         }
     }
 
     Ok(())
 }
 
-pub async fn full_deploy_command(args: &DeployArgs) -> Result<(), Box<dyn std::error::Error>> {
-    // Read the Rholang code from file
-    println!("Reading Rholang from: {}", args.file.display());
-    let rholang_code =
-        fs::read_to_string(&args.file).map_err(|e| format!("Failed to read file: {}", e))?;
-    println!("Code size: {} bytes", rholang_code.len());
-
-    // Initialize the F1r3fly API client
-    println!(
-        "🔌 Connecting to F1r3fly node at {}:{}",
-        args.host, args.grpc_port
-    );
-    let f1r3fly_api = F1r3flyApi::new(&args.private_key, &args.host, args.grpc_port);
-
-    let phlo_limit = if args.bigger_phlo {
-        "5,000,000,000"
-    } else {
-        "50,000"
-    };
-    println!("Using phlo limit: {}", phlo_limit);
-
-    // Calculate expiration timestamp
-    let expiration_timestamp = calculate_expiration_timestamp(args.expiration, args.expires_in);
-    if expiration_timestamp > 0 {
-        println!("Deploy expiration: {} ms", expiration_timestamp);
-    }
-
-    // Deploy and propose
-    println!("Deploying Rholang code and proposing a block...");
-    let start_time = Instant::now();
-
-    match f1r3fly_api
-        .full_deploy(
-            &rholang_code,
-            args.bigger_phlo,
-            "rholang",
-            expiration_timestamp,
-        )
-        .await
-    {
-        Ok(ProposeResult::Proposed(block_hash)) => {
-            let duration = start_time.elapsed();
-            println!("Deployment and block proposal successful!");
-            println!("Time taken: {:.2?}", duration);
-            println!("Block hash: {}", block_hash);
-        }
-        Ok(ProposeResult::Skipped(reason)) => {
-            let duration = start_time.elapsed();
-            println!("Deployment successful, but proposal was skipped.");
-            println!("Time taken: {:.2?}", duration);
-            println!("Skip reason: {}", reason);
-        }
-        Err(e) => {
-            println!("Operation failed!");
-            println!("Error: {}", e);
-            return Err(e);
-        }
-    }
-
-    Ok(())
-}
-
-pub async fn is_finalized_command(
-    args: &IsFinalizedArgs,
-) -> Result<FinalizeStatus, Box<dyn std::error::Error>> {
-    // Initialize the F1r3fly API client
-    println!(
-        "🔌 Connecting to F1r3fly node at {}:{}",
-        args.host, args.grpc_port
-    );
-    let f1r3fly_api = F1r3flyApi::new_readonly(&args.host, args.grpc_port);
+pub async fn is_finalized_command(args: &IsFinalizedArgs) -> CliResult {
+    let f1r3fly_api = args.node.api()?;
+    println!(" Connecting to F1r3fly node at {}", f1r3fly_api.endpoint());
 
     // Check if the block is finalized
-    println!("🔍 Checking if block is finalized: {}", args.block_hash);
+    println!(" Checking if block is finalized: {}", args.block_hash);
     println!(
-        "⏱️  Will retry every {} seconds, up to {} times",
+        " Will retry every {} seconds, up to {} times",
         args.retry_delay, args.max_attempts
     );
     let start_time = Instant::now();
@@ -256,533 +237,495 @@ pub async fn is_finalized_command(
         Ok(is_finalized) => {
             let duration = start_time.elapsed();
             if is_finalized {
-                println!("✅ Block is finalized!");
-                println!("⏱️  Time taken: {:.2?}", duration);
-
-                return Ok(FinalizeStatus::Finalized);
+                println!(" Block is finalized!");
             } else {
                 println!(
-                    "❌ Block is not finalized after {} attempts",
+                    " Block is not finalized after {} attempts",
                     args.max_attempts
                 );
-                println!("⏱️  Time taken: {:.2?}", duration);
-
-                return Ok(FinalizeStatus::Finalizing);
             }
+            println!(" Time taken: {duration:.2?}");
         }
         Err(e) => {
-            println!("❌ Error checking block finalization!");
-            println!("Error: {}", e);
-
-            return Ok(FinalizeStatus::FinalizationError(e.to_string()));
+            println!(" Error checking block finalization!");
+            println!("Error: {e}");
+            return Err(e.into());
         }
     }
-}
-
-pub async fn transfer_deploy(args: &TransferArgs) -> Result<String, Box<dyn std::error::Error>> {
-    println!("Initiating token transfer");
-
-    println!(
-        "Connecting to F1r3fly node at {}:{}",
-        args.host, args.grpc_port
-    );
-    let f1r3fly_api = F1r3flyApi::new(&args.private_key, &args.host, args.grpc_port);
-
-    println!("Deriving sender address from private key...");
-    let from_address = {
-        use crate::utils::CryptoUtils;
-        let secret_key = CryptoUtils::decode_private_key(&args.private_key)?;
-        let public_key = CryptoUtils::derive_public_key(&secret_key);
-        let public_key_hex = CryptoUtils::serialize_public_key(&public_key, false);
-        CryptoUtils::generate_vault_address(&public_key_hex)?
-    };
-
-    crate::vault::validate_address(&from_address)?;
-    crate::vault::validate_address(&args.to_address)?;
-
-    let amount_dust = args.amount; // earlier: `args.amount * 100_000_000`, but now we'll work in dust directly
-
-    println!("Transfer Details:");
-    println!("   From: {}", from_address);
-    println!("   To: {}", args.to_address);
-    println!(
-        "   Amount: {} tokens",
-        args.amount as f64 / 100_000_000.0
-    );
-    println!(
-        "   Phlo limit: {}",
-        if args.bigger_phlo {
-            "High (recommended for transfers)"
-        } else {
-            "Standard"
-        }
-    );
-
-    let rholang_code = generate_transfer_contract(&from_address, &args.to_address, amount_dust)?;
-
-    // Calculate expiration timestamp
-    let expiration_timestamp = calculate_expiration_timestamp(args.expiration, args.expires_in);
-    if expiration_timestamp > 0 {
-        println!("   Deploy expiration: {} ms", expiration_timestamp);
-    }
-
-    println!("Deploying transfer contract...");
-
-    match f1r3fly_api
-        .deploy(&rholang_code, args.bigger_phlo, "rholang", expiration_timestamp)
-        .await
-    {
-        Ok(deploy_id) => {
-            println!("✅ Transfer contract deployed successfully!");
-            println!("🆔 Deploy ID: {}", deploy_id);
-
-            return Ok(deploy_id);
-        }
-        Err(e) => {
-            println!("❌ Transfer deployment failed!");
-            println!("Error: {}", e);
-            return Err(e);
-        }
-    };
-}
-
-// Whether deploy is in block & check for finalization
-pub async fn check_deploy_status(
-    deploy_id: String,
-    args: &WaitArgs,
-) -> Result<DeployCompressedInfo, Box<dyn std::error::Error>> {
-    let f1r3fly_api =
-        F1r3flyApi::new_readonly(&args.http_node_args.host, args.http_node_args.http_port - 1);
-
-    let block_wait_start = Instant::now();
-    let max_block_wait_attempts = args.max_attempts;
-    let mut block_wait_attempts = 0;
-
-    println!("Waiting for deploy to be included in a block");
-
-    let block_hash = loop {
-        block_wait_attempts += 1;
-
-        // Show progress every 10 attempts or if we're at the end
-        if block_wait_attempts % 10 == 0 || block_wait_attempts >= max_block_wait_attempts {
-            println!(
-                "   Checking... ({}/{} attempts)",
-                block_wait_attempts, max_block_wait_attempts
-            );
-        }
-
-        match f1r3fly_api
-            .get_deploy_block_hash(&deploy_id, args.http_node_args.http_port)
-            .await
-        {
-            Ok(Some(hash)) => {
-                println!("✅ Deploy found in block: {}", hash);
-                break hash;
-            }
-            Ok(None) => {
-                if block_wait_attempts >= max_block_wait_attempts {
-                    println!(
-                        "❌ Timeout waiting for deploy to be included in block after {} seconds",
-                        max_block_wait_attempts * args.check_interval as u32
-                    );
-                    return Ok(DeployCompressedInfo::ok(
-                        CompressedDeployStatus::Deploying,
-                        None,
-                    ));
-                }
-                // Likely deploy not in block yet, continue waiting
-            }
-            Err(e) => {
-                println!("❌ Error checking deploy status: {}", e);
-                return Ok(DeployCompressedInfo::error(
-                    CompressedDeployStatus::DeployError,
-                    e.to_string().as_str(),
-                    None,
-                ));
-            }
-        }
-
-        tokio::time::sleep(tokio::time::Duration::from_secs(args.check_interval)).await;
-    };
-
-    let block_wait_duration = block_wait_start.elapsed();
-    println!("Block inclusion time: {:.2?}", block_wait_duration);
-
-    println!("🔍 Wait for block finalization using observer node");
-
-    // check with observer api
-    let finalized_args = IsFinalizedArgs::from_wait_args(block_hash.clone(), args);
-    let finalize_status = match is_finalized_command(&finalized_args).await {
-        Ok(status) => status,
-        Err(e) => {
-            return Ok(DeployCompressedInfo::error(
-                CompressedDeployStatus::FinalizationError,
-                e.to_string().as_str(),
-                Some(block_hash),
-            ));
-        }
-    };
-
-    return Ok(DeployCompressedInfo::from_finalize(
-        finalize_status,
-        Some(block_hash),
-    ));
-}
-
-pub async fn transfer_command(
-    args: &TransferArgs,
-) -> Result<(DeployCompressedInfo, String), Box<dyn std::error::Error>> {
-    println!("STEP 1: Transfer deploy");
-    let deploy_start_time = Instant::now();
-    let deploy_id = transfer_deploy(args).await?;
-    let deploy_duration = deploy_start_time.elapsed();
-    println!("⏱️  Deploy time: {:.2?}", deploy_duration);
-
-    // Handle propose logic if enabled
-    if args.propose {
-        println!("STEP 1.2: Transfer propose block");
-        let f1r3fly_api = F1r3flyApi::new(&args.private_key, &args.host, args.grpc_port);
-        let propose_start = Instant::now();
-
-        match f1r3fly_api.propose().await {
-            Ok(ProposeResult::Proposed(block_hash)) => {
-                let propose_duration = propose_start.elapsed();
-                println!("Block proposed successfully!");
-                println!("Propose time: {:.2?}", propose_duration);
-                println!("Block hash: {}", block_hash);
-            }
-            Ok(ProposeResult::Skipped(reason)) => {
-                let propose_duration = propose_start.elapsed();
-                println!("Block proposal skipped: {}", reason);
-                println!("Propose time: {:.2?}", propose_duration);
-            }
-            Err(e) => {
-                println!("Block proposal failed!");
-                println!("Error: {}", e);
-                return Err(e);
-            }
-        }
-    }
-
-    println!("STEP 2: Wait for transfer deploy to be finalized");
-    let wait_args: WaitArgs = WaitArgs::from_transfer_args(args);
-    let deploy_info: DeployCompressedInfo =
-        check_deploy_status(deploy_id.clone(), &wait_args).await?;
-
-    if *deploy_info.status() == CompressedDeployStatus::Finalized {
-        let total_duration = deploy_start_time.elapsed();
-        println!("🎉 Total transfer time: {:.2?}", total_duration);
-        println!("🎯 Transfer process completed!");
-    } else {
-        println!(
-            "⚠️  Transfer deploy status {:?} after {} attempts",
-            deploy_info.status(),
-            wait_args.max_attempts
-        );
-    }
-
-    Ok((deploy_info, deploy_id))
-}
-
-pub async fn bond_validator_command(
-    args: &BondValidatorArgs,
-) -> Result<(), Box<dyn std::error::Error>> {
-    println!("Bonding new validator to the network");
-    println!("Stake amount: {}", args.stake);
-
-    // Initialize the F1r3fly API client for deploying
-    let f1r3fly_api = F1r3flyApi::new(&args.private_key, &args.host, args.grpc_port);
-
-    let bond_template = include_str!("../../rho_examples/cli/bond.rho");
-
-    // Create the bonding Rholang code
-    let bonding_code = bond_template.replacen("{}", &args.stake.to_string(), 1);
-
-    // Calculate expiration timestamp
-    let expiration_timestamp = calculate_expiration_timestamp(args.expiration, args.expires_in);
-    if expiration_timestamp > 0 {
-        println!("Deploy expiration: {} ms", expiration_timestamp);
-    }
-
-    println!("Deploying bonding transaction...");
-    let deploy_start_time = Instant::now();
-
-    // STEP 1: Deploy the bonding code
-    let deploy_id = match f1r3fly_api
-        .deploy(&bonding_code, true, "rholang", expiration_timestamp)
-        .await 
-    {
-        Ok(deploy_id) => {
-            let deploy_duration = deploy_start_time.elapsed();
-            println!("Bonding deploy successful! Deploy ID: {}", deploy_id);
-            println!("Deploy time: {:.2?}", deploy_duration);
-            deploy_id
-        }
-        Err(e) => {
-            println!("Bonding deploy failed!");
-            println!("Error: {}", e);
-            return Err(e);
-        }
-    };
-
-    // STEP 2: Wait for deploy to be included in a block
-
-    // Handle propose logic if enabled
-    if args.propose {
-        println!("Proposing block to help finalize the bonding transaction...");
-        let propose_start = Instant::now();
-
-        match f1r3fly_api.propose().await {
-            Ok(ProposeResult::Proposed(block_hash)) => {
-                let propose_duration = propose_start.elapsed();
-                println!("Block proposed successfully!");
-                println!("Propose time: {:.2?}", propose_duration);
-                println!("Block hash: {}", block_hash);
-            }
-            Ok(ProposeResult::Skipped(reason)) => {
-                let propose_duration = propose_start.elapsed();
-                println!("Block proposal skipped: {}", reason);
-                println!("Propose time: {:.2?}", propose_duration);
-            }
-            Err(e) => {
-                println!("Block proposal failed!");
-                println!("Error: {}", e);
-                return Err(e);
-            }
-        }
-    }
-
-    let wait_args = WaitArgs::from_bond_validator_args(args);
-    let deploy_info = check_deploy_status(deploy_id, &wait_args).await?;
-
-    if *deploy_info.status() == CompressedDeployStatus::Finalized {
-        let total_duration = deploy_start_time.elapsed();
-        println!("🎉 Total bonding time: {:.2?}", total_duration);
-        println!("🎯 Bonding process completed!");
-    } else {
-        println!(
-            "⚠️  Bonding deploy status {:?} after {} attempts",
-            deploy_info.status(),
-            wait_args.max_attempts
-        );
-    }
-
-    println!("Validator bonding process completed!");
-    println!("Next steps:");
-    println!("   1. Verify the validator appears in the bonds list");
-    println!("   2. Check that the validator is participating in consensus");
-    println!("   3. Monitor for block proposals from the new validator");
 
     Ok(())
 }
 
-pub async fn deploy_and_wait_command(
-    args: &DeployAndWaitArgs,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // Read the Rholang code from file
-    println!("Reading Rholang from: {}", args.file);
-    let rholang_code =
-        fs::read_to_string(&args.file).map_err(|e| format!("Failed to read file: {}", e))?;
-    println!("Code size: {} bytes", rholang_code.len());
+pub async fn bond_validator_command(args: &BondValidatorArgs) -> CliResult {
+    println!("Bonding validator with stake: {}", args.stake);
 
-    // Initialize the F1r3fly API client
-    println!(
-        "Connecting to F1r3fly node at {}:{}",
-        args.host, args.grpc_port
-    );
-    let private_key = args.private_key.as_deref().unwrap();
-    let f1r3fly_api = F1r3flyApi::new(private_key, &args.host, args.grpc_port);
+    let manager = connect(&args.wait, &args.key, args.check_interval)?;
+    let start = Instant::now();
 
-    let phlo_limit = if args.bigger_phlo {
-        "5,000,000,000"
-    } else {
-        "50,000"
-    };
-    println!("Using phlo limit: {}", phlo_limit);
-
-    // Calculate expiration timestamp
-    let expiration_timestamp = calculate_expiration_timestamp(args.expiration, args.expires_in);
-    if expiration_timestamp > 0 {
-        println!("Deploy expiration: {} ms", expiration_timestamp);
-    }
-
-    // STEP 1: Deploy the Rholang code
-    println!("Deploying Rholang code...");
-    let deploy_start_time = Instant::now();
-
-    let deploy_id = match f1r3fly_api
-        .deploy(
-            &rholang_code,
-            args.bigger_phlo,
-            "rholang",
-            expiration_timestamp,
+    let result = manager
+        .deploy_and_wait(
+            &build_bond_rholang(&crate::vault::parse_amount(&args.stake)?)?,
+            &args.wait.deploy.options(args.phlo_limit),
         )
-        .await
-    {
-        Ok(deploy_id) => {
-            let deploy_duration = deploy_start_time.elapsed();
-            println!("Deploy successful! Deploy ID: {}", deploy_id);
-            println!("Deploy time: {:.2?}", deploy_duration);
-            deploy_id
-        }
-        Err(e) => {
-            println!("Deployment failed!");
-            println!("Error: {}", e);
-            return Err(e);
-        }
-    };
+        .await?;
 
-    // STEP 2: Wait for deploy to be included in a block
-    let wait_args = WaitArgs::from_deploy_args(args);
-    let deploy_info = check_deploy_status(deploy_id, &wait_args).await?;
+    println!("Deploy ID: {}", result.deploy_id);
+    println!("Block hash: {}", result.block_hash);
+    println!("Total time: {:.2?}", start.elapsed());
 
-    if *deploy_info.status() == CompressedDeployStatus::Finalized {
-        let total_duration = deploy_start_time.elapsed();
-        println!("Total deploy time: {:.2?}", total_duration);
-        println!("Deploy process completed!");
-    } else {
-        println!(
-            " Deploy status {:?} after {} attempts",
-            deploy_info.status(),
-            wait_args.max_attempts
-        );
+    ensure_pos_call_succeeded("Bond", &result)?;
+
+    if args.propose {
+        propose_after(&manager).await;
     }
 
+    println!("Bonding complete. Verify with: node_cli bonds --http <read-only node>");
     Ok(())
 }
 
-pub async fn get_deploy_command(
-    args: &GetDeployArgs,
-) -> Result<DeployInfo, Box<dyn std::error::Error>> {
-    println!("🔍 Looking up deploy: {}", args.deploy_id);
+pub async fn unbond_validator_command(args: &UnbondValidatorArgs) -> CliResult {
+    let manager = connect(&args.wait, &args.key, args.check_interval)?;
+    let public_key = manager.get_public_key_hex();
+    println!("Requesting withdrawal for validator: {public_key}");
+    let start = Instant::now();
+
+    let result = manager
+        .deploy_and_wait(WITHDRAW_RHOLANG, &args.wait.deploy.options(args.phlo_limit))
+        .await?;
+
+    println!("Deploy ID: {}", result.deploy_id);
+    println!("Block hash: {}", result.block_hash);
+    println!("Total time: {:.2?}", start.elapsed());
+
+    ensure_pos_call_succeeded("Withdrawal", &result)?;
+
+    println!("Withdrawal requested. The validator leaves the bond set at the next epoch boundary.");
     println!(
-        "🔌 Connecting to F1r3fly node at {}:{}",
-        args.host, args.http_port
+        "Track progress with: node_cli validator-status -k {public_key} --http <read-only node>"
+    );
+    Ok(())
+}
+
+/// Fail when a PoS method deploy errored, its verdict could not be read, or the
+/// contract rejected the call.
+fn ensure_pos_call_succeeded(action: &str, result: &DeployResult) -> CliResult {
+    let detail = result
+        .detail
+        .as_ref()
+        .map_err(|err| format!("{action} outcome could not be read: {err}"))?;
+    if let Some(failure) = detail.execution_failure() {
+        return Err(format!("{action} deploy failed: {failure}").into());
+    }
+    let data = result
+        .data
+        .as_ref()
+        .map_err(|err| format!("{action} verdict could not be read: {err}"))?;
+    Ok(parse_pos_call_result(data)?)
+}
+
+pub async fn transfer_command(args: &TransferArgs) -> CliResult {
+    let manager = connect(&args.wait, &args.key, args.check_interval)?;
+    let from_address = manager.get_address()?;
+
+    validate_vault_address(&from_address)?;
+    validate_vault_address(&args.to_address)?;
+
+    let amount_dust = if args.whole_tokens {
+        // Whole-token mode: ask the node how many decimals the native token has.
+        let status_json = manager.http().get_json("/api/status").await?;
+        let decimals = status_json
+            .get("nativeTokenDecimals")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or("node did not report valid token decimals; cannot convert whole tokens")?;
+        crate::vault::tokens_to_dust(&args.amount, decimals)?
+    } else {
+        crate::vault::parse_amount(&args.amount)?
+    };
+
+    println!(
+        "Transfer: {} -> {} ({} dust)",
+        from_address, args.to_address, amount_dust
     );
 
-    // Initialize the F1r3fly API client (private key not needed for read operations)
-    let f1r3fly_api = F1r3flyApi::new_readonly(&args.host, args.http_port);
+    let rholang_code =
+        crate::vault::build_transfer_rholang(&from_address, &args.to_address, &amount_dust)?;
 
+    let start = Instant::now();
+
+    let result = manager
+        .deploy_and_wait(&rholang_code, &args.wait.deploy.options(args.phlo_limit))
+        .await?;
+
+    println!("Deploy ID: {}", result.deploy_id);
+    println!("Block hash: {}", result.block_hash);
+    if let Ok(detail) = &result.detail {
+        println!("Cost: {}", detail.cost);
+    }
+    println!("Total time: {:.2?}", start.elapsed());
+
+    crate::vault::check_transfer_result(result)?;
+
+    if args.propose {
+        propose_after(&manager).await;
+    }
+
+    println!("Transfer complete.");
+    Ok(())
+}
+
+pub async fn deploy_and_wait_command(args: &DeployAndWaitArgs) -> CliResult {
+    let rholang_code =
+        fs::read_to_string(&args.file).map_err(|e| format!("Failed to read file: {e}"))?;
+
+    let manager = connect(&args.wait, &args.key, args.check_interval)?;
+
+    println!("Deploying and waiting for finalization...");
+    let start = Instant::now();
+
+    let result = manager
+        .deploy_and_wait(&rholang_code, &args.wait.deploy.options(args.phlo_limit))
+        .await?;
+
+    println!("Deploy ID: {}", result.deploy_id);
+    println!("Block hash: {}", result.block_hash);
+    match &result.detail {
+        Ok(detail) => {
+            println!("Block number: {}", detail.block_number);
+            println!("Cost: {}", detail.cost);
+            if let Some(failure) = detail.execution_failure() {
+                println!("Errored: true");
+                println!("Deploy error: {failure}");
+            }
+        }
+        Err(err) => println!("Execution: unreadable ({err})"),
+    }
+    match &result.data {
+        Ok(data) if data.is_empty() => println!("Data: (none)"),
+        Ok(data) => {
+            for (i, par) in data.iter().enumerate() {
+                println!("Data[{i}]: {}", super::show(par));
+            }
+        }
+        Err(err) => println!("Data: unreadable ({err})"),
+    }
+    println!("Total time: {:.2?}", start.elapsed());
+
+    if args.propose {
+        propose_after(&manager).await;
+    }
+
+    result.detail?;
+    result.data?;
+    Ok(())
+}
+
+pub async fn get_deploy_command(args: &GetDeployArgs) -> CliResult {
+    let node = args.node.node()?;
     let start_time = Instant::now();
 
-    match f1r3fly_api
-        .get_deploy_info(&args.deploy_id, args.http_port)
-        .await
-    {
-        Ok(deploy_info) => {
-            let duration = start_time.elapsed();
-
-            match args.format.as_str() {
-                "none" => {}
-                "json" => {
-                    let json_output = serde_json::to_string_pretty(&deploy_info)?;
-                    println!("{}", json_output);
+    // Try detail view first (Rust node with PR #472+)
+    if let Ok(Some(detail)) = node.get_deploy_detail(&args.deploy_id).await {
+        let duration = start_time.elapsed();
+        match args.format.as_str() {
+            "json" => {
+                println!("{}", serde_json::to_string_pretty(&detail)?);
+            }
+            "summary" => {
+                println!(
+                    "Deploy {} in block {} (#{}) cost={} errored={}",
+                    args.deploy_id,
+                    detail.block_hash,
+                    detail.block_number,
+                    detail.cost,
+                    detail.errored
+                );
+            }
+            _ => {
+                println!("Deploy Information");
+                println!("----------------------------------------");
+                println!("Deploy ID:    {}", detail.deploy_id);
+                println!("Block Hash:   {}", detail.block_hash);
+                println!("Block Number: {}", detail.block_number);
+                println!("Finalized:    {}", detail.is_finalized);
+                if let Some(ref deployer) = detail.deployer {
+                    println!("Deployer:     {deployer}");
                 }
-                "summary" => match deploy_info.status {
-                    DeployStatus::Included => {
-                        if let Some(block_hash) = &deploy_info.block_hash {
-                            println!(
-                                "✅ Deploy {} included in block {}",
-                                deploy_info.deploy_id, block_hash
-                            );
-                        } else {
-                            println!("✅ Deploy {} included in block", deploy_info.deploy_id);
-                        }
+                println!("Cost:         {}", detail.cost);
+                println!("Errored:      {}", detail.errored);
+                if let Some(ref err) = detail.system_deploy_error {
+                    if !err.is_empty() {
+                        println!("Error:        {err}");
                     }
-                    DeployStatus::Deploying => {
-                        println!(
-                            "⏳ Deploy {} pending (not yet in block)",
-                            deploy_info.deploy_id
-                        );
+                }
+                if let Some(price) = detail.phlo_price {
+                    println!("Phlo Price:   {price}");
+                }
+                if let Some(limit) = detail.phlo_limit {
+                    println!("Phlo Limit:   {limit}");
+                }
+                println!("Timestamp:    {}", detail.timestamp);
+                if let Some(ref algo) = detail.sig_algorithm {
+                    println!("Sig Algo:     {algo}");
+                }
+                if args.verbose {
+                    if let Some(vabn) = detail.valid_after_block_number {
+                        println!("VABN:         {vabn}");
                     }
-                    DeployStatus::DeployError(ref err) => {
-                        println!("❌ Deploy {} error: {}", deploy_info.deploy_id, err);
-                    }
-                },
-                "pretty" | _ => {
-                    println!("📋 Deploy Information");
-                    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-                    println!("🆔 Deploy ID: {}", deploy_info.deploy_id);
+                }
+                println!("Query time:   {duration:.2?}");
+            }
+        }
+        return Ok(());
+    }
 
-                    match deploy_info.status {
-                        DeployStatus::Included => {
-                            println!("✅ Status: Included in block");
-                            if let Some(block_hash) = &deploy_info.block_hash {
-                                println!("🧱 Block Hash: {}", block_hash);
-                            }
-                        }
-                        DeployStatus::Deploying => {
-                            println!("⏳ Status: Deploying (not yet in block)");
-                        }
-                        DeployStatus::DeployError(ref err) => {
-                            println!("❌ Status: Error - {}", err);
-                            println!("⏱️  Query time: {:.2?}", duration);
-                        }
+    // Fall back to default view (works on all nodes)
+    match node.get_deploy(&args.deploy_id).await {
+        Ok(Some(json)) => {
+            let duration = start_time.elapsed();
+            match args.format.as_str() {
+                "json" => {
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                }
+                _ => {
+                    println!("Deploy Information (basic view)");
+                    println!("----------------------------------------");
+                    println!("Deploy ID:    {}", args.deploy_id);
+                    if let Some(hash) = json.get("blockHash").and_then(|v| v.as_str()) {
+                        println!("Block Hash:   {hash}");
                     }
-
-                    if args.verbose || deploy_info.status == DeployStatus::Included {
-                        if let Some(sender) = &deploy_info.sender {
-                            println!("👤 Sender: {}", sender);
-                        }
-                        if let Some(seq_num) = deploy_info.seq_num {
-                            println!("🔢 Sequence Number: {}", seq_num);
-                        }
-                        if let Some(timestamp) = deploy_info.timestamp {
-                            println!("🕐 Timestamp: {}", timestamp);
-                        }
-                        if let Some(shard_id) = &deploy_info.shard_id {
-                            println!("🌐 Shard ID: {}", shard_id);
-                        }
-                        if let Some(sig_algorithm) = &deploy_info.sig_algorithm {
-                            println!("🔐 Signature Algorithm: {}", sig_algorithm);
-                        }
-                        if args.verbose {
-                            if let Some(sig) = &deploy_info.sig {
-                                println!("✍️  Signature: {}", sig);
-                            }
-                        }
+                    if let Some(num) = json.get("blockNumber").and_then(|v| v.as_i64()) {
+                        println!("Block Number: {num}");
                     }
-
-                    println!("⏱️  Query time: {:.2?}", duration);
+                    if let Some(sender) = json.get("sender").and_then(|v| v.as_str()) {
+                        println!("Sender:       {sender}");
+                    }
+                    if let Some(ts) = json.get("timestamp").and_then(|v| v.as_i64()) {
+                        println!("Timestamp:    {ts}");
+                    }
+                    println!("Query time:   {duration:.2?}");
+                    println!();
+                    println!(
+                        "Note: deploy execution details (cost, errored) require Rust node v0.4.11+"
+                    );
                 }
             }
-            Ok(deploy_info)
+        }
+        Ok(None) => {
+            println!("Deploy {} not found", args.deploy_id);
         }
         Err(e) => {
-            println!("❌ Error retrieving deploy information: {}", e);
-            return Err(e);
+            println!("Error retrieving deploy information: {e}");
+            return Err(e.into());
         }
-    }
-}
-
-pub fn validate_vault_address(address: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if !address.starts_with("1111") {
-        return Err("Invalid vault address format: must start with '1111'".into());
-    }
-
-    if address.len() < 40 {
-        return Err("Invalid vault address format: too short".into());
     }
 
     Ok(())
 }
 
-fn generate_transfer_contract(
-    from_address: &str,
-    to_address: &str,
-    amount_dust: u64,
-) -> Result<String, String> {
-    let transfer_template = include_str!("../../rho_examples/cli/transfer.rho");
+/// Validate a vault address before submitting a transfer. Kept public for ASI consumers.
+pub fn validate_vault_address(address: &str) -> CliResult {
+    Ok(crate::vault::validate_address(address)?)
+}
 
-    let transfer_code = transfer_template
-        .replacen("{}", from_address, 1)
-        .replacen("{}", to_address, 1)
-        .replacen("{}", to_address, 1)
-        .replacen("{}", &amount_dust.to_string(), 1)
-        .replacen("{}", &amount_dust.to_string(), 1);
+/// Read data at a deploy ID from a specific block
+pub async fn get_data_command(args: &GetDataArgs) -> CliResult {
+    let pars = args
+        .node
+        .api()?
+        .get_data_at_deploy_id(&args.deploy_id, &args.block_hash)
+        .await?;
 
-    // println!("Generated transfer Rholang code:");
-    // println!("{}", transfer_code);
+    if pars.is_empty() {
+        println!(
+            "No data found for deploy {} at block {}",
+            args.deploy_id, args.block_hash
+        );
+    } else {
+        for (i, par) in pars.iter().enumerate() {
+            println!("{}", super::show(par));
+            if i < pars.len() - 1 {
+                println!("---");
+            }
+        }
+    }
 
-    Ok(transfer_code)
+    Ok(())
+}
+
+/// Check canonical-state finalization status of a deploy by signature.
+///
+/// Hits the node's `/api/deploy-finalization-status/{sig}` endpoint and
+/// renders the result. State is one of `Finalized`, `Failed`, `Pending`,
+/// `Expired` — see `DeployFinalizationStatus` for terminality semantics.
+pub async fn deploy_status_command(args: &DeployStatusArgs) -> CliResult {
+    let sig_hex = args.sig.trim_start_matches("0x");
+
+    let node = args.node.node()?;
+    let start = Instant::now();
+
+    let status = match node.deploy_finalization_status(sig_hex).await? {
+        Some(s) => s,
+        None => {
+            return Err(node.finalization_status_unserved().await.into());
+        }
+    };
+    let duration = start.elapsed();
+
+    match args.format.as_str() {
+        "json" => {
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        _ => {
+            println!("Deploy Finalization Status");
+            println!("----------------------------------------");
+            println!("Sig:              {sig_hex}");
+            println!("State:            {}", status.state);
+            println!("Rejection count:  {}", status.rejection_count);
+            match status.latest_block_hash.as_deref() {
+                Some(hash) => println!("Latest block:     {hash}"),
+                None => println!("Latest block:     (not yet included)"),
+            }
+            println!("Query time:       {duration:.2?}");
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use f1r3fly_models::rhoapi::expr::ExprInstance;
+    use f1r3fly_models::rhoapi::{ETuple, Expr, Par};
+
+    fn finalized(data: crate::Result<Vec<Par>>) -> DeployResult {
+        DeployResult {
+            deploy_id: "3045".to_string(),
+            block_hash: "abcd".to_string(),
+            detail: Ok(crate::f1r3fly_api::DeployDetail::finalized("3045", false)),
+            data,
+        }
+    }
+
+    fn verdict(accepted: bool) -> Vec<Par> {
+        let flag = Par {
+            exprs: vec![Expr {
+                expr_instance: Some(ExprInstance::GBool(accepted)),
+            }],
+            ..Default::default()
+        };
+        vec![Par {
+            exprs: vec![Expr {
+                expr_instance: Some(ExprInstance::ETupleBody(ETuple {
+                    ps: vec![flag, Par::default()],
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        }]
+    }
+
+    #[test]
+    fn an_unreadable_verdict_is_not_reported_as_a_rejection() {
+        let err = ensure_pos_call_succeeded(
+            "Withdrawal",
+            &finalized(Err(crate::Error::transport(
+                "http://localhost:40401",
+                crate::TransportError::TimedOut(std::time::Duration::from_secs(1)),
+            ))),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("could not be read"), "{err}");
+        assert!(err.contains("no answer within 1s"), "{err}");
+        assert!(!err.contains("rejected"), "{err}");
+    }
+
+    fn endpoint(url: &str) -> crate::Endpoint {
+        crate::Endpoint::parse(url).unwrap()
+    }
+
+    fn key() -> SigningKey {
+        SigningKey::from_hex(&"01".repeat(32)).unwrap()
+    }
+
+    #[test]
+    fn endpoint_flags_reach_the_connection_config() {
+        use clap::Parser;
+
+        let args = DeployAndWaitArgs::try_parse_from([
+            "deploy-and-wait",
+            "-f",
+            "contract.rho",
+            "--grpc",
+            "https://node.example:443",
+            "--http",
+            "https://node.example:8443",
+            "--observer",
+            "http://observer.example:40403",
+        ])
+        .unwrap();
+        let config = build_config(&args.wait, key(), args.check_interval).unwrap();
+        assert_eq!(config.grpc, endpoint("https://node.example:443"));
+        assert_eq!(config.http, endpoint("https://node.example:8443"));
+        assert_eq!(
+            config.observer,
+            Some(endpoint("http://observer.example:40403"))
+        );
+    }
+
+    #[test]
+    fn without_observer_flag_no_observer_is_polled() {
+        use clap::Parser;
+
+        let args = DeployAndWaitArgs::try_parse_from(["deploy-and-wait", "-f", "c.rho"]).unwrap();
+        let config = build_config(&args.wait, key(), args.check_interval).unwrap();
+        assert_eq!(config.grpc, endpoint("http://localhost:40401"));
+        assert_eq!(config.http, endpoint("http://localhost:40403"));
+        assert_eq!(config.observer, None);
+    }
+
+    #[test]
+    fn port_flags_are_gone_and_endpoints_are_validated() {
+        use clap::Parser;
+
+        for args in [
+            &["deploy-and-wait", "-f", "c.rho", "-p", "40401"][..],
+            &["deploy-and-wait", "-f", "c.rho", "--http-port", "40403"],
+            &["deploy-and-wait", "-f", "c.rho", "--observer-port", "1"],
+            &[
+                "deploy-and-wait",
+                "-f",
+                "c.rho",
+                "--grpc",
+                "localhost:40401",
+            ],
+            &["deploy-and-wait", "-f", "c.rho", "--private-key", "00"],
+            &["deploy-and-wait", "-f", "c.rho", "-k", "00"],
+        ] {
+            assert!(
+                DeployAndWaitArgs::try_parse_from(args).is_err(),
+                "{args:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_verdict_decides_the_outcome() {
+        assert!(ensure_pos_call_succeeded("Bond", &finalized(Ok(verdict(true)))).is_ok());
+
+        let err = ensure_pos_call_succeeded("Bond", &finalized(Ok(verdict(false)))).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<crate::Error>(),
+                Some(crate::Error::ContractRejected {
+                    contract: crate::Contract::ProofOfStake,
+                    ..
+                })
+            ),
+            "{err}"
+        );
+    }
 }

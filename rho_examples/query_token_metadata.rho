@@ -1,0 +1,16 @@
+// Query the native token metadata from the on-chain TokenMetadata contract.
+// Returns a tuple (name, symbol, decimals) on the return channel.
+//
+// Usage:
+//   node_cli exploratory-deploy --grpc http://localhost:40452 -f rho_examples/query_token_metadata.rho
+//
+// Expected output on the ASI integration fixture:
+//   ("ASI", "ASI", 8)
+// Other networks report their own configured metadata.
+
+new ret, rl(`rho:registry:lookup`), tmCh in {
+  rl!(`rho:system:tokenMetadata`, *tmCh) |
+  for (@(_, TokenMetadata) <- tmCh) {
+    @TokenMetadata!("all", *ret)
+  }
+}

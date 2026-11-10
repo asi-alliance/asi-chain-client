@@ -68,7 +68,7 @@ pub fn generate_insert_signed_signature(
     let message = Message::from_digest(hash.into());
 
     Secp256k1::new()
-        .sign_ecdsa(&message, key)
+        .sign_ecdsa(message, key)
         .serialize_der()
         .to_vec()
 }
@@ -78,7 +78,7 @@ pub fn generate_insert_signed_signature(
 /// The URI format is: `rho:id:<zbase32-encoded-hash-with-crc14>`
 pub fn public_key_to_uri(public_key: &PublicKey) -> String {
     let pubkey_bytes = public_key.serialize_uncompressed();
-    let hash = Blake2b::<U32>::new().chain_update(&pubkey_bytes).finalize();
+    let hash = Blake2b::<U32>::new().chain_update(pubkey_bytes).finalize();
     let crc_bytes = compute_crc14(&hash);
 
     let mut full_key = Vec::with_capacity(34);
@@ -87,7 +87,7 @@ pub fn public_key_to_uri(public_key: &PublicKey) -> String {
     full_key.push(crc_bytes[1] << 2);
 
     let encoded = zbase32::encode(&full_key, 270);
-    format!("rho:id:{}", encoded)
+    format!("rho:id:{encoded}")
 }
 
 /// Compute CRC14 checksum for URI generation
@@ -116,47 +116,30 @@ fn compute_crc14(data: &[u8]) -> [u8; 2] {
 mod tests {
     use super::*;
 
+    fn public_key(byte: u8) -> secp256k1::PublicKey {
+        SecretKey::from_byte_array([byte; 32])
+            .unwrap()
+            .public_key(&Secp256k1::new())
+    }
+
     #[test]
     fn test_uri_is_deterministic() {
-        let secp = Secp256k1::new();
-        let private_key_hex = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657";
-        let secret_key_bytes = hex::decode(private_key_hex).unwrap();
-        let secret_key = SecretKey::from_slice(&secret_key_bytes).unwrap();
-        let public_key = PublicKey::from_secret_key(&secp, &secret_key);
-
-        let uri1 = public_key_to_uri(&public_key);
-        let uri2 = public_key_to_uri(&public_key);
-        assert_eq!(uri1, uri2);
+        assert_eq!(
+            public_key_to_uri(&public_key(1)),
+            public_key_to_uri(&public_key(1))
+        );
     }
 
     #[test]
     fn test_uri_format() {
-        let secp = Secp256k1::new();
-        let private_key_hex = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657";
-        let secret_key_bytes = hex::decode(private_key_hex).unwrap();
-        let secret_key = SecretKey::from_slice(&secret_key_bytes).unwrap();
-        let public_key = PublicKey::from_secret_key(&secp, &secret_key);
-
-        let uri = public_key_to_uri(&public_key);
-        assert!(uri.starts_with("rho:id:"));
+        assert!(public_key_to_uri(&public_key(1)).starts_with("rho:id:"));
     }
 
     #[test]
     fn test_different_keys_produce_different_uris() {
-        let secp = Secp256k1::new();
-
-        let key1_hex = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657";
-        let secret_key1 =
-            SecretKey::from_slice(&hex::decode(key1_hex).unwrap()).unwrap();
-        let public_key1 = PublicKey::from_secret_key(&secp, &secret_key1);
-
-        let key2_hex = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
-        let secret_key2 =
-            SecretKey::from_slice(&hex::decode(key2_hex).unwrap()).unwrap();
-        let public_key2 = PublicKey::from_secret_key(&secp, &secret_key2);
-
-        let uri1 = public_key_to_uri(&public_key1);
-        let uri2 = public_key_to_uri(&public_key2);
-        assert_ne!(uri1, uri2);
+        assert_ne!(
+            public_key_to_uri(&public_key(1)),
+            public_key_to_uri(&public_key(2))
+        );
     }
 }

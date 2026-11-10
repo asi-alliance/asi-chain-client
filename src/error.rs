@@ -1,300 +1,306 @@
-use std::error::Error;
+//! The library's error type.
+
 use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
 
-/// Custom error types for the node-cli application
-#[derive(Debug)]
-pub enum NodeCliError {
-    /// Network-related errors (HTTP requests, connection issues)
-    Network(NetworkError),
-    /// Cryptographic errors (key generation, validation, signing)
-    Crypto(CryptoError),
-    /// File system errors (reading/writing files)
-    File(FileError),
-    /// API errors (gRPC calls, response parsing)
-    Api(ApiError),
-    /// Configuration errors (invalid arguments, missing required fields)
-    Config(ConfigError),
-    /// General application errors
-    General(String),
+/// Everything a library call can fail with.
+///
+/// Variants describe what went wrong for the caller, not which function
+/// noticed it, so code can branch on them: a failed read is worth retrying,
+/// an [`InvalidInput`](Error::InvalidInput) is not.
+///
+/// Each message includes its cause, so `source()` returns `None`: reporting
+/// the cause both ways would print it twice. Code that needs the cause reads
+/// the variant's field.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// The request did not reach the node, or its answer did not come back.
+    /// A deploy that failed this way may still have been submitted.
+    #[error("cannot reach {endpoint}: {cause}")]
+    Transport {
+        endpoint: String,
+        cause: TransportError,
+    },
+
+    /// The node answered an HTTP request with a non-success status.
+    #[error("{url} answered HTTP {status}{}: {message}", with_code(.code))]
+    Http {
+        url: String,
+        status: u16,
+        /// The node's machine-readable error code, such as `readonly_node_required`.
+        code: Option<String>,
+        message: String,
+    },
+
+    /// A gRPC call ended with a non-OK status.
+    #[error("{endpoint} answered gRPC {}: {}", .status.code(), .status.message())]
+    Grpc {
+        endpoint: String,
+        status: Box<tonic::Status>,
+    },
+
+    /// The node handled the request and refused it.
+    #[error("the node refused {operation}: {message}")]
+    NodeRejected {
+        operation: &'static str,
+        message: String,
+    },
+
+    /// The node's answer did not have the expected shape.
+    #[error("unexpected {what} from the node: {detail}")]
+    Decode { what: &'static str, detail: String },
+
+    /// An argument was malformed or out of range.
+    #[error("invalid {what}: {detail}")]
+    InvalidInput { what: &'static str, detail: String },
+
+    /// A required environment variable is not set.
+    #[error("{var} is not set")]
+    MissingConfig { var: &'static str },
+
+    /// A local file could not be read or written.
+    #[error("{}: {cause}", .path.display())]
+    Io {
+        path: PathBuf,
+        cause: std::io::Error,
+    },
+
+    /// The deploy executed and failed.
+    #[error("deploy {deploy_id} failed{}", describe(.execution))]
+    DeployFailed {
+        deploy_id: String,
+        /// The node's account of the failed execution, when it gave one.
+        execution: Option<String>,
+    },
+
+    /// The deploy finalized, but its result on the `deployId` channel could not
+    /// be read. Its effects are final: read the result again by deploy ID, and
+    /// never resubmit the deploy.
+    #[error(
+        "deploy {deploy_id} finalized in block {block_hash}, but its result could not be read: {cause}"
+    )]
+    DeployResultUnreadable {
+        deploy_id: String,
+        block_hash: String,
+        cause: Box<Error>,
+    },
+
+    /// The deploy's validity window closed without it landing canonically.
+    #[error("deploy {deploy_id} expired without canonical inclusion")]
+    DeployExpired { deploy_id: String },
+
+    /// No node reported a verdict for the deploy within the wait budget.
+    #[error("deploy {deploy_id} reached no verdict within {}s{}", .waited.as_secs(), describe(.execution))]
+    FinalizationTimeout {
+        deploy_id: String,
+        waited: Duration,
+        /// A failed execution the deploy node already reported, if any.
+        execution: Option<String>,
+    },
+
+    /// Two nodes reported different terminal verdicts for the same deploy.
+    #[error(
+        "deploy {deploy_id}: the deploy node reports {node} but the observer reports {observer}"
+    )]
+    ConflictingVerdicts {
+        deploy_id: String,
+        node: String,
+        observer: String,
+    },
+
+    /// The node does not serve an endpoint the call needs.
+    #[error("{endpoint} does not serve {feature} (requires {requirement})")]
+    NodeTooOld {
+        endpoint: String,
+        feature: &'static str,
+        requirement: &'static str,
+    },
+
+    /// A system contract executed the call and answered with a rejection.
+    #[error("{contract} rejected the call: {reason}")]
+    ContractRejected { contract: Contract, reason: String },
 }
 
-/// Network-related error types
-#[derive(Debug)]
-pub enum NetworkError {
-    ConnectionFailed(String),
-    HttpError(u16, String),
-    Timeout(String),
-    InvalidUrl(String),
-    RequestFailed(String),
+/// Why a request did not complete at the transport level.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TransportError {
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    #[error(transparent)]
+    Grpc(#[from] tonic::transport::Error),
+    #[error(transparent)]
+    WebSocket(Box<tokio_tungstenite::tungstenite::Error>),
+    #[error("no answer within {0:?}")]
+    TimedOut(Duration),
 }
 
-/// Cryptographic error types
-#[derive(Debug)]
-pub enum CryptoError {
-    InvalidPrivateKey(String),
-    InvalidPublicKey(String),
-    KeyGenerationFailed(String),
-    SigningFailed(String),
-    AddressGenerationFailed(String),
-    HexDecodeFailed(String),
+impl From<tokio_tungstenite::tungstenite::Error> for TransportError {
+    fn from(error: tokio_tungstenite::tungstenite::Error) -> Self {
+        TransportError::WebSocket(Box::new(error))
+    }
 }
 
-/// File system error types
-#[derive(Debug)]
-pub enum FileError {
-    ReadFailed(String, String),
-    WriteFailed(String, String),
-    NotFound(String),
-    PermissionDenied(String),
-    InvalidPath(String),
+/// A system contract that can reject a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Contract {
+    Vault,
+    ProofOfStake,
 }
 
-/// API error types
-#[derive(Debug)]
-pub enum ApiError {
-    GrpcError(String),
-    ParseError(String),
-    ResponseError(String),
-    InvalidResponse(String),
-    ServiceUnavailable(String),
-}
-
-/// Configuration error types
-#[derive(Debug)]
-pub enum ConfigError {
-    MissingRequired(String),
-    InvalidValue(String, String),
-    ConflictingOptions(String),
-    InvalidFormat(String),
-}
-
-impl fmt::Display for NodeCliError {
+impl fmt::Display for Contract {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            NodeCliError::Network(e) => write!(f, "Network error: {}", e),
-            NodeCliError::Crypto(e) => write!(f, "Crypto error: {}", e),
-            NodeCliError::File(e) => write!(f, "File error: {}", e),
-            NodeCliError::Api(e) => write!(f, "API error: {}", e),
-            NodeCliError::Config(e) => write!(f, "Configuration error: {}", e),
-            NodeCliError::General(msg) => write!(f, "Error: {}", msg),
+        f.write_str(match self {
+            Contract::Vault => "the vault",
+            Contract::ProofOfStake => "PoS",
+        })
+    }
+}
+
+fn with_code(code: &Option<String>) -> String {
+    code.as_ref()
+        .map(|code| format!(" ({code})"))
+        .unwrap_or_default()
+}
+
+fn describe(execution: &Option<String>) -> String {
+    execution
+        .as_ref()
+        .map(|execution| format!(": {execution}"))
+        .unwrap_or_default()
+}
+
+impl Error {
+    pub(crate) fn transport(
+        endpoint: impl Into<String>,
+        source: impl Into<TransportError>,
+    ) -> Self {
+        Error::Transport {
+            endpoint: endpoint.into(),
+            cause: source.into(),
+        }
+    }
+
+    pub(crate) fn grpc(endpoint: impl Into<String>, status: tonic::Status) -> Self {
+        Error::Grpc {
+            endpoint: endpoint.into(),
+            status: Box::new(status),
+        }
+    }
+
+    pub(crate) fn decode(what: &'static str, detail: impl fmt::Display) -> Self {
+        Error::Decode {
+            what,
+            detail: detail.to_string(),
+        }
+    }
+
+    pub(crate) fn invalid(what: &'static str, detail: impl fmt::Display) -> Self {
+        Error::InvalidInput {
+            what,
+            detail: detail.to_string(),
         }
     }
 }
 
-impl fmt::Display for NetworkError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            NetworkError::ConnectionFailed(msg) => write!(f, "Connection failed: {}", msg),
-            NetworkError::HttpError(code, msg) => write!(f, "HTTP {} error: {}", code, msg),
-            NetworkError::Timeout(msg) => write!(f, "Request timed out: {}", msg),
-            NetworkError::InvalidUrl(url) => write!(f, "Invalid URL: {}", url),
-            NetworkError::RequestFailed(msg) => write!(f, "Request failed: {}", msg),
+/// Result type of the library.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_thread_safe<T: std::error::Error + Send + Sync + 'static>() {}
+
+    #[test]
+    fn errors_cross_threads_and_await_points() {
+        assert_thread_safe::<Error>();
+        assert_thread_safe::<TransportError>();
+    }
+
+    #[test]
+    fn errors_stay_small_enough_to_return_by_value() {
+        assert!(
+            std::mem::size_of::<Error>() <= 128,
+            "{} bytes",
+            std::mem::size_of::<Error>()
+        );
+    }
+
+    #[test]
+    fn deploy_outcomes_name_the_execution_failure_only_when_known() {
+        let failed = Error::DeployFailed {
+            deploy_id: "abc".into(),
+            execution: Some("block 7 (cost 0): Insufficient funds".into()),
+        };
+        assert_eq!(
+            failed.to_string(),
+            "deploy abc failed: block 7 (cost 0): Insufficient funds"
+        );
+        let timeout = Error::FinalizationTimeout {
+            deploy_id: "abc".into(),
+            waited: Duration::from_secs(300),
+            execution: None,
+        };
+        assert_eq!(
+            timeout.to_string(),
+            "deploy abc reached no verdict within 300s"
+        );
+    }
+
+    #[test]
+    fn causes_are_reported_once_in_the_message_not_again_as_source() {
+        use std::error::Error as _;
+        let transport = Error::transport(
+            "http://n:40412/",
+            TransportError::TimedOut(Duration::from_secs(2)),
+        );
+        let grpc = Error::grpc("http://n:40412/", tonic::Status::unavailable("busy"));
+        let io = Error::Io {
+            path: "/tmp/key".into(),
+            cause: std::io::Error::other("disk full"),
+        };
+        for (error, cause) in [
+            (transport, "no answer within 2s"),
+            (grpc, "busy"),
+            (io, "disk full"),
+        ] {
+            assert!(error.to_string().contains(cause), "{error}");
+            assert!(error.source().is_none(), "{error}");
         }
     }
-}
 
-impl fmt::Display for CryptoError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CryptoError::InvalidPrivateKey(msg) => write!(f, "Invalid private key: {}", msg),
-            CryptoError::InvalidPublicKey(msg) => write!(f, "Invalid public key: {}", msg),
-            CryptoError::KeyGenerationFailed(msg) => write!(f, "Key generation failed: {}", msg),
-            CryptoError::SigningFailed(msg) => write!(f, "Signing failed: {}", msg),
-            CryptoError::AddressGenerationFailed(msg) => {
-                write!(f, "Address generation failed: {}", msg)
-            }
-            CryptoError::HexDecodeFailed(msg) => write!(f, "Hex decode failed: {}", msg),
-        }
-    }
-}
-
-impl fmt::Display for FileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FileError::ReadFailed(path, msg) => {
-                write!(f, "Failed to read file '{}': {}", path, msg)
-            }
-            FileError::WriteFailed(path, msg) => {
-                write!(f, "Failed to write file '{}': {}", path, msg)
-            }
-            FileError::NotFound(path) => write!(f, "File not found: {}", path),
-            FileError::PermissionDenied(path) => write!(f, "Permission denied: {}", path),
-            FileError::InvalidPath(path) => write!(f, "Invalid path: {}", path),
-        }
-    }
-}
-
-impl fmt::Display for ApiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ApiError::GrpcError(msg) => write!(f, "gRPC error: {}", msg),
-            ApiError::ParseError(msg) => write!(f, "Parse error: {}", msg),
-            ApiError::ResponseError(msg) => write!(f, "Response error: {}", msg),
-            ApiError::InvalidResponse(msg) => write!(f, "Invalid response: {}", msg),
-            ApiError::ServiceUnavailable(msg) => write!(f, "Service unavailable: {}", msg),
-        }
-    }
-}
-
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ConfigError::MissingRequired(field) => write!(f, "Missing required field: {}", field),
-            ConfigError::InvalidValue(field, msg) => {
-                write!(f, "Invalid value for '{}': {}", field, msg)
-            }
-            ConfigError::ConflictingOptions(msg) => write!(f, "Conflicting options: {}", msg),
-            ConfigError::InvalidFormat(msg) => write!(f, "Invalid format: {}", msg),
-        }
-    }
-}
-
-impl Error for NodeCliError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            NodeCliError::Network(e) => Some(e),
-            NodeCliError::Crypto(e) => Some(e),
-            NodeCliError::File(e) => Some(e),
-            NodeCliError::Api(e) => Some(e),
-            NodeCliError::Config(e) => Some(e),
-            NodeCliError::General(_) => None,
-        }
-    }
-}
-
-impl Error for NetworkError {}
-impl Error for CryptoError {}
-impl Error for FileError {}
-impl Error for ApiError {}
-impl Error for ConfigError {}
-
-// Conversion from std::io::Error to NodeCliError
-impl From<std::io::Error> for NodeCliError {
-    fn from(err: std::io::Error) -> Self {
-        match err.kind() {
-            std::io::ErrorKind::NotFound => {
-                NodeCliError::File(FileError::NotFound(err.to_string()))
-            }
-            std::io::ErrorKind::PermissionDenied => {
-                NodeCliError::File(FileError::PermissionDenied(err.to_string()))
-            }
-            _ => NodeCliError::File(FileError::ReadFailed(
-                "unknown".to_string(),
-                err.to_string(),
+    #[test]
+    fn an_unreadable_result_names_the_finalized_deploy_and_its_cause() {
+        let error = Error::DeployResultUnreadable {
+            deploy_id: "abc".into(),
+            block_hash: "b1".into(),
+            cause: Box::new(Error::transport(
+                "http://n:40412/",
+                TransportError::TimedOut(Duration::from_secs(2)),
             )),
-        }
+        };
+        assert_eq!(
+            error.to_string(),
+            "deploy abc finalized in block b1, but its result could not be read: \
+             cannot reach http://n:40412/: no answer within 2s"
+        );
+    }
+
+    #[test]
+    fn http_errors_name_the_node_error_code() {
+        let error = Error::Http {
+            url: "http://n:40403/api/estimate-cost".into(),
+            status: 400,
+            code: Some("rholang_bad_term".into()),
+            message: "syntax error".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "http://n:40403/api/estimate-cost answered HTTP 400 (rholang_bad_term): syntax error"
+        );
     }
 }
-
-// Conversion from reqwest::Error to NodeCliError
-impl From<reqwest::Error> for NodeCliError {
-    fn from(err: reqwest::Error) -> Self {
-        if err.is_timeout() {
-            NodeCliError::Network(NetworkError::Timeout(err.to_string()))
-        } else if err.is_connect() {
-            NodeCliError::Network(NetworkError::ConnectionFailed(err.to_string()))
-        } else {
-            NodeCliError::Network(NetworkError::RequestFailed(err.to_string()))
-        }
-    }
-}
-
-// Conversion from serde_json::Error to NodeCliError
-impl From<serde_json::Error> for NodeCliError {
-    fn from(err: serde_json::Error) -> Self {
-        NodeCliError::Api(ApiError::ParseError(err.to_string()))
-    }
-}
-
-// Conversion from secp256k1::Error to NodeCliError
-impl From<secp256k1::Error> for NodeCliError {
-    fn from(err: secp256k1::Error) -> Self {
-        NodeCliError::Crypto(CryptoError::InvalidPrivateKey(err.to_string()))
-    }
-}
-
-// Conversion from hex::FromHexError to NodeCliError
-impl From<hex::FromHexError> for NodeCliError {
-    fn from(err: hex::FromHexError) -> Self {
-        NodeCliError::Crypto(CryptoError::HexDecodeFailed(err.to_string()))
-    }
-}
-
-// Conversion from String to NodeCliError
-impl From<String> for NodeCliError {
-    fn from(err: String) -> Self {
-        NodeCliError::General(err)
-    }
-}
-
-// Conversion from &str to NodeCliError
-impl From<&str> for NodeCliError {
-    fn from(err: &str) -> Self {
-        NodeCliError::General(err.to_string())
-    }
-}
-
-// Conversion from Box<dyn Error> to NodeCliError
-impl From<Box<dyn Error>> for NodeCliError {
-    fn from(err: Box<dyn Error>) -> Self {
-        NodeCliError::General(err.to_string())
-    }
-}
-
-/// Result type alias for convenience
-pub type Result<T> = std::result::Result<T, NodeCliError>;
-
-/// Helper functions for creating specific error types
-impl NodeCliError {
-    pub fn network_connection_failed(msg: &str) -> Self {
-        NodeCliError::Network(NetworkError::ConnectionFailed(msg.to_string()))
-    }
-
-    pub fn network_http_error(code: u16, msg: &str) -> Self {
-        NodeCliError::Network(NetworkError::HttpError(code, msg.to_string()))
-    }
-
-    pub fn crypto_invalid_private_key(msg: &str) -> Self {
-        NodeCliError::Crypto(CryptoError::InvalidPrivateKey(msg.to_string()))
-    }
-
-    pub fn crypto_invalid_public_key(msg: &str) -> Self {
-        NodeCliError::Crypto(CryptoError::InvalidPublicKey(msg.to_string()))
-    }
-
-    pub fn file_read_failed(path: &str, msg: &str) -> Self {
-        NodeCliError::File(FileError::ReadFailed(path.to_string(), msg.to_string()))
-    }
-
-    pub fn file_write_failed(path: &str, msg: &str) -> Self {
-        NodeCliError::File(FileError::WriteFailed(path.to_string(), msg.to_string()))
-    }
-
-    pub fn config_missing_required(field: &str) -> Self {
-        NodeCliError::Config(ConfigError::MissingRequired(field.to_string()))
-    }
-
-    pub fn config_invalid_value(field: &str, msg: &str) -> Self {
-        NodeCliError::Config(ConfigError::InvalidValue(
-            field.to_string(),
-            msg.to_string(),
-        ))
-    }
-
-    pub fn http_error(msg: &str) -> Self {
-        NodeCliError::Network(NetworkError::RequestFailed(msg.to_string()))
-    }
-
-    pub fn websocket_error(msg: &str) -> Self {
-        NodeCliError::Network(NetworkError::ConnectionFailed(msg.to_string()))
-    }
-
-    pub fn parse_error(msg: &str) -> Self {
-        NodeCliError::Api(ApiError::ParseError(msg.to_string()))
-    }
-
-    pub fn io_error(msg: &str) -> Self {
-        NodeCliError::File(FileError::ReadFailed("io".to_string(), msg.to_string()))
-    }
-}
-

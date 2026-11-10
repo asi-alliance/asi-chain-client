@@ -1,30 +1,50 @@
 [package]
 name = "node_cli"
-version = "0.1.1"
+version = "0.2.9"
 edition = "2021"
+license = "Apache-2.0"
 
 [features]
 default = ["cli"]
-cli = ["dep:clap", "dep:ratatui", "dep:crossterm"]
+cli = ["dep:clap", "dep:ratatui", "dep:crossterm", "dep:tracing-subscriber", "dep:toml"]
+# Gates the node-backed suite. Without it `cargo test --test integration`
+# fails rather than skipping, so the suite cannot pass by not running.
+integration = []
 
 [[bin]]
 name = "node_cli"
 required-features = ["cli"]
 
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+harness = false
+required-features = ["cli", "integration"]
+
+[[test]]
+name = "transfer_reports"
+required-features = ["cli"]
+
 [dependencies]
 num-bigint = "0.4"
-# F1r3fly protocol
-f1r3fly-models = { package = "models", git = "https://github.com/F1R3FLY-io/f1r3node-rust", rev = "fe6cce76e8a0766039342eac644b0dbbecf5bae1" }
-f1r3fly-crypto = { package = "crypto", git = "https://github.com/F1R3FLY-io/f1r3node-rust", rev = "fe6cce76e8a0766039342eac644b0dbbecf5bae1" }
-f1r3fly-rholang = { package = "rholang", git = "https://github.com/F1R3FLY-io/f1r3node-rust", rev = "fe6cce76e8a0766039342eac644b0dbbecf5bae1" }
-f1r3fly-casper = { package = "casper", git = "https://github.com/F1R3FLY-io/f1r3node-rust", rev = "fe6cce76e8a0766039342eac644b0dbbecf5bae1" }
+# Protocol types pinned to the source of the ASI integration node image.
+# Update all revisions, Cargo.lock and the integration image digest together.
+f1r3fly-models = { package = "models", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "1b5a92f13ca7e23605150aa66fd795a36a7ae8f1" }
+f1r3fly-shared = { package = "shared", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "1b5a92f13ca7e23605150aa66fd795a36a7ae8f1" }
+f1r3fly-crypto = { package = "crypto", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "1b5a92f13ca7e23605150aa66fd795a36a7ae8f1" }
+f1r3fly-rholang = { package = "rholang", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "1b5a92f13ca7e23605150aa66fd795a36a7ae8f1" }
+f1r3fly-casper = { package = "casper", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "1b5a92f13ca7e23605150aa66fd795a36a7ae8f1" }
 prost = "0.14"
+base64 = "0.22"
+
+# gRPC
+tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 
 # Crypto
-secp256k1 = { version = "0.28.0", features = ["rand-std"] }
+secp256k1 = { version = "0.31", features = ["rand"] }
 blake2 = "0.10.6"
 rand = "0.8.5"
 
@@ -33,11 +53,12 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 hex = "0.4.3"
 bs58 = "0.5.0"
-base64 = "0.22"
 
 # Networking
-reqwest = { version = "0.11", features = ["json", "rustls-tls"], default-features = false }
-tokio-tungstenite = "0.21"
+reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 futures-util = "0.3"
 
 # Hashing
@@ -48,10 +69,18 @@ typenum = "1.16.0"
 # Library modules
 chrono = "0.4"
 log = "0.4"
+tracing = "0.1"
+thiserror = "2.0"
 crc = "3"
 zbase32 = "0.1"
 
 # CLI-only (behind "cli" feature)
-clap = { version = "4.4.6", features = ["derive"], optional = true }
-ratatui = { version = "0.28", optional = true }
-crossterm = { version = "0.28", optional = true }
+clap = { version = "4.4.6", features = ["derive", "env", "string"], optional = true }
+ratatui = { version = "0.30", optional = true }
+crossterm = { version = "0.29", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+toml = { version = "0.8", optional = true }
+
+[dev-dependencies]
+libtest-mimic = "0.8.2"
+rcgen = "0.13"

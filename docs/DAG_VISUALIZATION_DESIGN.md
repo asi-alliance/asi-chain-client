@@ -18,10 +18,10 @@ This document describes the design for a real-time, scrollable DAG (Directed Acy
 
 ```bash
 # Start the DAG viewer
-node-cli dag --host localhost --port 40403
+node-cli dag --http http://localhost:40403
 
 # Options
-node-cli dag --host <host> --port <port> [OPTIONS]
+node-cli dag --http <URL> [OPTIONS]
   --depth <N>        Initial blocks to load (default: 50)
   --no-live          Disable real-time updates
   --validators       Color-code by validator
@@ -261,7 +261,7 @@ pub struct DagApp {
     selected_index: usize,
     viewport_height: usize,
     show_details: bool,
-    ws_receiver: mpsc::Receiver<RChainEvent>,
+    ws_receiver: mpsc::Receiver<NodeEvent>,
     running: bool,
 }
 
@@ -314,7 +314,7 @@ Reuse existing WebSocket code from `commands/events.rs`:
 ```rust
 pub async fn spawn_event_listener(
     ws_url: String,
-    sender: mpsc::Sender<RChainEvent>,
+    sender: mpsc::Sender<NodeEvent>,
 ) -> Result<JoinHandle<()>> {
     tokio::spawn(async move {
         loop {

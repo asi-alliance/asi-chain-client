@@ -4,6 +4,222 @@ All notable changes to the F1r3fly rust-client will be documented in this file.
 This changelog is automatically generated from conventional commits.
 
 
+## [0.2.9] - 2026-10-30
+
+### Bug Fixes
+
+- never release a version twice, and let dev declare the next version
+- never overwrite a saved key, and check profile fields reach their arguments
+- refuse a key file together with FIREFLY_PRIVATE_KEY
+- refuse a CA on plaintext, removed env vars and defaults that cannot work
+- patch pulldown-cmark advisory RUSTSEC-2026-0414
+- normalize external signatures and resolve resends of expired deploys
+- make an unreadable result of a finalized deploy non-retryable
+- dump node logs by compose service name
+- name the read-only requirement when the report never arrives
+- warn once per node while finalization status is unavailable
+- wait for the node's transfer report instead of reporting none
+- take the first terminal verdict from either node
+- read block-approval-received and report unknown event types
+- give epoch-info and epoch-rewards only the port each reads
+- preserve signed amounts in failed transfer reports
+- preserve BigInt token and stake amounts
+- patch rustls, rustls-webpki, tokio and webpki-roots advisories
+
+### Documentation
+
+- signing keys, configuration profiles and generated test keys
+- stop printing a funded private key in the README
+- correct the bonding path and the query port split
+
+### Features
+
+- validator-status reports whether the validator is proposing
+- return query results as values, and balances from the node's balance endpoint [**breaking**]
+- resolve settings from flags, environment and config profiles, with config show
+- take signing keys from a key file or the environment, never a flag [**breaking**]
+- bound every request with connect and request timeouts, and accept HTTP base paths
+- reach nodes by URL, with TLS and an optional observer [**breaking**]
+
+### Miscellaneous
+
+- remove an unreferenced committed node certificate
+
+### Refactoring
+
+- one Send + Sync error type for the library [**breaking**]
+- parse the PoS tuple once and share the BigInt canonical check
+
+### Testing
+
+- wait for the read-only node to settle a deploy before reading its state
+- generate every key per run instead of committing them
+- point the transfer-report fixture at --http
+
+### Build
+
+- move ratatui to 0.30, off the unsound lru 0.12
+- pin node crates to the dev commit CI tests against
+
+
+## [0.2.7] - 2026-09-16
+
+### Bug Fixes
+
+- release the dependency set CI tested
+- report the errored execution instead of a bare timeout
+- let deploy-and-wait commands set the observer HTTP port
+- bump rustls to 0.23.45 (RUSTSEC-2026-0285)
+- fail the CLI transfer when the vault rejects it
+- report activation, withdrawal and deploy results truthfully
+- report PoS rejections and errored deploys
+- read PoS query results instead of block header bonds
+- patch h2 and chacha20 advisories
+
+### Documentation
+
+- document the integration suite and fix the observer variable name
+
+### Features
+
+- withdraw a validator's bond
+- make the observer HTTP port explicit [**breaking**]
+
+### Refactoring
+
+- drop the block-level finalization fallback
+
+### Testing
+
+- drop two unused keys
+- retire the smoke suites for the integration suite
+- cover PoS through a real joiner, and the rest of the CLI
+- cover transfers, and name a node that died
+- cover the deploy lifecycle
+- add the shard harness and the routing group
+- own the shard the suite runs against
+
+### Style
+
+- format the integration suite
+
+
+## [0.2.6] - 2026-08-04
+
+### CI
+
+- drop vestigial two-node-type wording from smoke tests
+- retire the Scala smoke leg and stop swallowing test failures
+
+
+## [0.2.5] - 2026-07-30
+
+### Bug Fixes
+
+- keep transfer/deploy futures Send in wait_for_deploy_finalization
+
+
+## [0.2.4] - 2026-07-29
+
+### Bug Fixes
+
+- point TO_ADDR at a valid REV address
+- transfer() fails on deploy errors and vault rejections
+- fund vault transfers with 500k phlo instead of the 50k default
+
+### Testing
+
+- live smoke coverage for on-chain transfer success; fail deploys on tip-lookup errors
+
+
+## [0.2.3] - 2026-07-28
+
+### CI
+
+- add clippy, cargo-deny, and markdown link checks
+
+### Documentation
+
+- remove stale dependencies section from README
+
+### Miscellaneous
+
+- point f1r3node deps at f1r3node-rust v0.4.23
+
+
+## [0.2.2] - 2026-07-28
+
+### Bug Fixes
+
+- pass private key to generate-vault-address command
+- fall back to deploy node on observer errors
+- derive native token decimals from node status
+- run cargo fmt and export FIREFLY_PRIVATE_KEY in smoke test
+- remove hardcoded private key from client source
+
+### CI
+
+- pin rust node image to v0.4.23; use valid unbonded key in smoke tests
+- fix smoke compose paths/ports; release patch-only on main
+
+### Documentation
+
+- update --amount docs for base units default, add --whole-tokens flag
+
+### Miscellaneous
+
+- deprecate staging branch; releases from main only
+
+
+## [0.2.1] - 2026-05-14
+
+### Documentation
+
+- add CONTRIBUTING and PR template; ci: pin all branches to :dev image
+
+### Features
+
+- deploy-status command and sig-level finalization polling (#20)
+- expand extract_par_data to handle URIs, bytes, and collections
+
+### Miscellaneous
+
+- increase default timeouts
+
+
+## [0.1.3] - 2026-04-23
+
+### Bug Fixes
+
+- address PR review feedback
+- tolerate Scala node in status, WS events, and smoke tests
+
+### CI
+
+- revert Rust CI to standalone node
+
+### Features
+
+- update for API redesign, add integration tests, CI shard
+- display native token metadata in status command
+- support all 9 event types, rename watch-blocks to watch-events
+
+### Deps
+
+- switch from path to git tag rust-v0.4.13
+
+### Style
+
+- apply cargo fmt
+
+
+## [0.1.2] - 2026-04-10
+
+### Refactoring
+
+- client library restructure, new commands, docs (#16)
+
+
 ## [0.1.1] - 2026-03-30
 
 ### CI

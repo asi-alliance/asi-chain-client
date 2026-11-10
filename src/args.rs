@@ -1,10 +1,220 @@
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand};
 use std::path::PathBuf;
+
+use crate::commands::CliResult;
+use crate::connection_manager::{DEFAULT_GRPC_URL, DEFAULT_HTTP_URL};
+use crate::endpoint::Endpoint;
+use crate::f1r3fly_api::F1r3flyApi;
+use crate::node_http::NodeHttp;
+use crate::signing_key::SigningKey;
+
+fn parse_endpoint(url: &str) -> Result<Endpoint, String> {
+    Endpoint::parse(url).map_err(|e| e.to_string())
+}
+
+/// How every endpoint of a command is reached: trusted certificate
+/// authorities and timeouts
+#[derive(Args, Debug, Clone)]
+pub struct TransportArgs {
+    /// PEM file of the certificate authorities that https endpoints are
+    /// trusted against, in place of the bundled public roots
+    #[arg(long = "ca-cert", env = "FIREFLY_CA_CERT")]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Seconds a connection to a node may take to establish
+    #[arg(
+        long = "connect-timeout",
+        env = "FIREFLY_CONNECT_TIMEOUT",
+        default_value_t = crate::endpoint::DEFAULT_CONNECT_TIMEOUT.as_secs(),
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub connect_timeout: u64,
+
+    /// Seconds a single request to a node may take
+    #[arg(
+        long = "timeout",
+        env = "FIREFLY_REQUEST_TIMEOUT",
+        default_value_t = crate::endpoint::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub timeout: u64,
+}
+
+impl TransportArgs {
+    /// `endpoint`, with this command's certificate authorities and timeouts.
+    pub fn apply(&self, endpoint: &Endpoint) -> CliResult<Endpoint> {
+        let endpoint = endpoint
+            .clone()
+            .with_connect_timeout(std::time::Duration::from_secs(self.connect_timeout))
+            .with_request_timeout(std::time::Duration::from_secs(self.timeout));
+        let Some(path) = &self.ca_cert else {
+            return Ok(endpoint);
+        };
+        let pem = std::fs::read(path).map_err(|cause| crate::Error::Io {
+            path: path.clone(),
+            cause,
+        })?;
+        Ok(endpoint.with_ca_certificates(pem)?)
+    }
+}
+
+/// Where a command's signing key comes from. A key is never taken as a flag
+/// value, which would leave it in shell history and the process list.
+#[derive(Args, Debug, Clone)]
+pub struct KeyArgs {
+    /// File holding the signing key's hex; it must not be readable by group or
+    /// others. Without it, the key is read from FIREFLY_PRIVATE_KEY
+    #[arg(long = "private-key-file", env = "FIREFLY_PRIVATE_KEY_FILE")]
+    pub private_key_file: Option<PathBuf>,
+}
+
+impl KeyArgs {
+    pub fn load(&self) -> CliResult<SigningKey> {
+        Ok(self.load_optional()?.ok_or(crate::Error::MissingConfig {
+            var: "--private-key-file or FIREFLY_PRIVATE_KEY",
+        })?)
+    }
+
+    /// The key, or `None` when neither source is set. Both set is an error,
+    /// since signing with the one not intended would go unnoticed.
+    pub fn load_optional(&self) -> CliResult<Option<SigningKey>> {
+        if let Some(path) = &self.private_key_file {
+            if std::env::var_os("FIREFLY_PRIVATE_KEY").is_some() {
+                return Err(crate::Error::invalid(
+                    "signing key",
+                    format!(
+                        "both a key file ({}) and FIREFLY_PRIVATE_KEY are set; use one",
+                        path.display()
+                    ),
+                )
+                .into());
+            }
+            return Ok(Some(SigningKey::from_file(path)?));
+        }
+        match std::env::var("FIREFLY_PRIVATE_KEY") {
+            Ok(hex) => {
+                Ok(Some(SigningKey::from_hex(&hex).map_err(|e| {
+                    crate::Error::invalid("FIREFLY_PRIVATE_KEY", e)
+                })?))
+            }
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(crate::Error::invalid("FIREFLY_PRIVATE_KEY", "not unicode").into())
+            }
+        }
+    }
+}
+
+/// The node a command reaches over gRPC
+#[derive(Args, Debug, Clone)]
+pub struct GrpcNodeArgs {
+    /// Node gRPC endpoint, http:// or https://, with no path
+    #[arg(long = "grpc", env = "FIREFLY_GRPC_URL", default_value = DEFAULT_GRPC_URL, value_parser = parse_endpoint)]
+    pub grpc: Endpoint,
+
+    #[command(flatten)]
+    pub transport: TransportArgs,
+}
+
+impl GrpcNodeArgs {
+    pub fn api(&self) -> CliResult<F1r3flyApi> {
+        Ok(F1r3flyApi::new(self.transport.apply(&self.grpc)?)?)
+    }
+}
+
+/// The node a command reaches over HTTP
+#[derive(Args, Debug, Clone)]
+pub struct HttpNodeArgs {
+    /// Node HTTP endpoint, http:// or https://, optionally with a base path
+    #[arg(long = "http", env = "FIREFLY_HTTP_URL", default_value = DEFAULT_HTTP_URL, value_parser = parse_endpoint)]
+    pub http: Endpoint,
+
+    #[command(flatten)]
+    pub transport: TransportArgs,
+}
+
+impl HttpNodeArgs {
+    pub fn node(&self) -> CliResult<NodeHttp> {
+        Ok(NodeHttp::new(self.transport.apply(&self.http)?)?)
+    }
+}
+
+/// A read-only node a command queries over gRPC. There is no built-in
+/// default: the default node ports are a validator's, which refuses these
+/// queries.
+#[derive(Args, Debug, Clone)]
+pub struct ReadOnlyGrpcArgs {
+    /// gRPC endpoint of a read-only node, http:// or https://, with no path
+    #[arg(id = "readonly_grpc", long = "grpc", env = "FIREFLY_READONLY_GRPC_URL", value_parser = parse_endpoint)]
+    pub grpc: Endpoint,
+
+    #[command(flatten)]
+    pub transport: TransportArgs,
+}
+
+impl ReadOnlyGrpcArgs {
+    pub fn api(&self) -> CliResult<F1r3flyApi> {
+        Ok(F1r3flyApi::new(self.transport.apply(&self.grpc)?)?)
+    }
+}
+
+/// A read-only node a command queries over HTTP. There is no built-in
+/// default: the default node ports are a validator's, which refuses these
+/// queries.
+#[derive(Args, Debug, Clone)]
+pub struct ReadOnlyHttpArgs {
+    /// HTTP endpoint of a read-only node, http:// or https://, optionally with a base path
+    #[arg(id = "readonly_http", long = "http", env = "FIREFLY_READONLY_HTTP_URL", value_parser = parse_endpoint)]
+    pub http: Endpoint,
+
+    #[command(flatten)]
+    pub transport: TransportArgs,
+}
+
+impl ReadOnlyHttpArgs {
+    pub fn node(&self) -> CliResult<NodeHttp> {
+        Ok(NodeHttp::new(self.transport.apply(&self.http)?)?)
+    }
+}
+
+/// The node a command reaches over both gRPC and HTTP
+#[derive(Args, Debug, Clone)]
+pub struct NodeArgs {
+    /// Node gRPC endpoint, http:// or https://, with no path
+    #[arg(long = "grpc", env = "FIREFLY_GRPC_URL", default_value = DEFAULT_GRPC_URL, value_parser = parse_endpoint)]
+    pub grpc: Endpoint,
+
+    /// Node HTTP endpoint, http:// or https://, optionally with a base path
+    #[arg(long = "http", env = "FIREFLY_HTTP_URL", default_value = DEFAULT_HTTP_URL, value_parser = parse_endpoint)]
+    pub http: Endpoint,
+
+    #[command(flatten)]
+    pub transport: TransportArgs,
+}
+
+impl NodeArgs {
+    pub fn api(&self) -> CliResult<F1r3flyApi> {
+        Ok(F1r3flyApi::new(self.transport.apply(&self.grpc)?)?)
+    }
+
+    pub fn node(&self) -> CliResult<NodeHttp> {
+        Ok(NodeHttp::new(self.transport.apply(&self.http)?)?)
+    }
+}
 
 /// Command-line interface for interacting with F1r3fly nodes
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
 pub struct Cli {
+    /// Config file holding named profiles (default: $XDG_CONFIG_HOME/f1r3fly/node_cli.toml,
+    /// or ~/.config/f1r3fly/node_cli.toml)
+    #[arg(long = "config", env = "FIREFLY_CONFIG", global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Profile of the config file to take settings from (default: the file's default_profile)
+    #[arg(long = "profile", env = "FIREFLY_PROFILE", global = true)]
+    pub profile: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -17,17 +227,20 @@ pub enum Commands {
     /// Propose a block to the F1r3fly network
     Propose(ProposeArgs),
 
-    /// Deploy Rholang code and propose a block in one operation
-    FullDeploy(DeployArgs),
-
-    /// Deploy Rholang code and wait for finalization
+    /// Deploy Rholang code, wait for finalization, and read result
     DeployAndWait(DeployAndWaitArgs),
+
+    /// Read data at a deploy ID from a specific block
+    GetData(GetDataArgs),
 
     /// Check if a block is finalized
     IsFinalized(IsFinalizedArgs),
 
-    /// Execute Rholang code without committing to the blockchain (exploratory deployment)
+    /// Execute Rholang code without committing to the blockchain (exploratory deployment; needs a read-only node)
     ExploratoryDeploy(ExploratoryDeployArgs),
+
+    /// Estimate phlogiston cost of Rholang code without deploying
+    EstimateCost(EstimateCostArgs),
 
     /// Generate a public key from a private key
     GeneratePublicKey(GeneratePublicKeyArgs),
@@ -39,39 +252,40 @@ pub enum Commands {
     GenerateVaultAddress(GenerateVaultAddressArgs),
 
     /// Get node status and peer information
-    Status(HttpArgs),
+    Status(HttpNodeArgs),
 
     /// Get recent blocks or specific block information
     Blocks(BlocksArgs),
 
-    /// Get current validator bonds from PoS contract
-    Bonds(HttpArgs),
+    /// Get current validator bonds from PoS contract (needs a read-only node)
+    Bonds(ReadOnlyHttpArgs),
 
-    /// Get active validators from PoS contract
-    ActiveValidators(HttpArgs),
+    /// Get active validators from PoS contract (needs a read-only node)
+    ActiveValidators(ReadOnlyHttpArgs),
 
-    /// Check wallet balance for a specific address
+    /// Check wallet balance for a specific address (needs a read-only node)
     WalletBalance(WalletBalanceArgs),
 
     /// Check if a validator is bonded
     BondStatus(BondStatusArgs),
 
     /// Get node metrics
-    Metrics(HttpArgs),
+    Metrics(HttpNodeArgs),
 
     /// Bond a new validator to the network (dynamic validator addition)
     BondValidator(BondValidatorArgs),
+
+    /// Withdraw a validator's bond (takes effect at the next epoch boundary)
+    UnbondValidator(UnbondValidatorArgs),
 
     /// Check network health across multiple nodes
     NetworkHealth(NetworkHealthArgs),
 
     /// Get the last finalized block
-    LastFinalizedBlock(HttpArgs),
+    LastFinalizedBlock(HttpNodeArgs),
 
     /// Get blocks in the main chain
     ShowMainChain(ShowMainChainArgs),
-
-    TransferDeploy(TransferArgs),
 
     /// Transfer tokens between addresses
     Transfer(TransferArgs),
@@ -82,17 +296,17 @@ pub enum Commands {
     /// Get a specific deploy by ID
     GetDeploy(GetDeployArgs),
 
-    /// Get current epoch information and status
-    EpochInfo(PosQueryArgs),
+    /// Get current epoch information and status (needs a read-only node)
+    EpochInfo(ReadOnlyGrpcArgs),
 
-    /// Check individual validator status (bonded, active, quarantine)
+    /// Check individual validator status: bonded, active, withdrawal progress (needs a read-only node)
     ValidatorStatus(ValidatorStatusArgs),
 
-    /// Get current epoch rewards information
-    EpochRewards(PosQueryArgs),
+    /// Get current epoch rewards information (needs a read-only node)
+    EpochRewards(ReadOnlyHttpArgs),
 
-    /// Get network-wide consensus health overview
-    NetworkConsensus(PosQueryArgs),
+    /// Get network-wide consensus health overview (needs a read-only node)
+    NetworkConsensus(ReadOnlyHttpArgs),
 
     /// Get blocks by height range
     GetBlocksByHeight(GetBlocksByHeightArgs),
@@ -100,61 +314,98 @@ pub enum Commands {
     /// Extract node ID from TLS private key file
     GetNodeId(GetNodeIdArgs),
 
-    /// Watch real-time block events via WebSocket
-    WatchBlocks(WatchBlocksArgs),
+    /// Watch real-time node events via WebSocket
+    WatchEvents(WatchEventsArgs),
 
     /// Interactive DAG visualization with real-time updates
     Dag(DagArgs),
 
-    /// Get transfer information from a block's deploys
+    /// Get transfer information from a block's deploys (needs a read-only node)
     BlockTransfers(BlockTransfersArgs),
+
+    /// Check canonical-state finalization status of a deploy by signature
+    DeployStatus(DeployStatusArgs),
+
+    /// Inspect the settings commands resolve from flags, environment and config profiles
+    Config(ConfigArgs),
 }
 
-#[derive(Parser, Debug)]
-pub struct DeployAndWaitArgs {
-    /// Rholang file to deploy
-    #[arg(short, long)]
-    pub file: String,
+#[derive(Args, Debug)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub action: ConfigAction,
+}
 
-    /// Private key for deploy (defaults to well-known dev key)
-    #[arg(
-        short = 'k',
-        long = "private-key",
-        default_value = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657"
-    )]
-    pub private_key: Option<String>,
+#[derive(Subcommand, Debug)]
+pub enum ConfigAction {
+    /// Show each setting's resolved value and where it came from: a flag, the
+    /// environment, the selected profile, or the built-in default
+    Show(Box<ConfigShowArgs>),
+}
 
-    /// Node hostname
-    #[arg(short = 'H', long = "host", default_value = "localhost")]
-    pub host: String,
+/// Every setting a profile can hold, under the same flags and environment
+/// variables the commands read, so `config show` resolves them the same way.
+#[derive(Args, Debug)]
+pub struct ConfigShowArgs {
+    #[arg(long = "grpc", env = "FIREFLY_GRPC_URL", default_value = DEFAULT_GRPC_URL, value_parser = parse_endpoint)]
+    pub grpc: Endpoint,
 
-    /// gRPC port for deploy operations
-    #[arg(short, long = "grpc-port", default_value_t = 40412)]
-    pub grpc_port: u16,
+    #[arg(long = "http", env = "FIREFLY_HTTP_URL", default_value = DEFAULT_HTTP_URL, value_parser = parse_endpoint)]
+    pub http: Endpoint,
 
-    /// HTTP port for status queries
-    #[arg(long = "http-port", default_value_t = 40413)]
-    pub http_port: u16,
+    #[arg(long = "observer", env = "FIREFLY_OBSERVER_URL", value_parser = parse_endpoint)]
+    pub observer: Option<Endpoint>,
 
-    /// Use bigger phlo limit (100,000,000 instead of 50,000)
-    #[arg(long = "bigger-phlo")]
-    pub bigger_phlo: bool,
+    #[arg(id = "internal_grpc", long = "internal-grpc", env = "FIREFLY_INTERNAL_GRPC_URL", default_value = DEFAULT_INTERNAL_GRPC_URL, value_parser = parse_endpoint)]
+    pub internal_grpc: Endpoint,
 
-    /// Maximum wait time in seconds
+    #[arg(long = "readonly-grpc", env = "FIREFLY_READONLY_GRPC_URL", value_parser = parse_endpoint)]
+    pub readonly_grpc: Option<Endpoint>,
+
+    #[arg(long = "readonly-http", env = "FIREFLY_READONLY_HTTP_URL", value_parser = parse_endpoint)]
+    pub readonly_http: Option<Endpoint>,
+
+    #[arg(long = "shard-id", env = "FIREFLY_SHARD_ID", default_value = crate::deploy::DEFAULT_SHARD_ID)]
+    pub shard_id: String,
+
+    #[command(flatten)]
+    pub transport: TransportArgs,
+
+    #[command(flatten)]
+    pub key: KeyArgs,
+}
+
+/// Node, finalization-wait and expiration options of commands that deploy and
+/// wait for the deploy to finalize
+#[derive(Args, Debug)]
+pub struct DeployWaitArgs {
+    #[command(flatten)]
+    pub node: NodeArgs,
+
+    /// HTTP endpoint of a second node, such as the shard's read-only node,
+    /// polled alongside the deploy node for the deploy's verdict
+    #[arg(long = "observer", env = "FIREFLY_OBSERVER_URL", value_parser = parse_endpoint)]
+    pub observer: Option<Endpoint>,
+
+    /// Maximum seconds to wait for the deploy to finalize
     #[arg(long = "max-wait", default_value_t = 300)]
     pub max_wait: u64,
 
-    /// Check interval in seconds
-    #[arg(long = "check-interval", default_value_t = 5)]
-    pub check_interval: u64,
+    #[command(flatten)]
+    pub deploy: DeployOptionsArgs,
+}
 
-    /// Observer node host for finalization checks (falls back to main host if not specified)
-    #[arg(long = "observer-host")]
-    pub observer_host: Option<String>,
+/// What a deploying command signs into its deploy, beyond the term and its
+/// phlo limit, whose default differs per command
+#[derive(Args, Debug)]
+pub struct DeployOptionsArgs {
+    /// Price per phlo, in the native token's base units
+    #[arg(long = "phlo-price", default_value_t = crate::deploy::DEFAULT_PHLO_PRICE)]
+    pub phlo_price: i64,
 
-    /// Observer node gRPC port for finalization checks (falls back to 40452 if not specified)
-    #[arg(long = "observer-grpc-port")]
-    pub observer_grpc_port: Option<u16>,
+    /// Shard the deploy is signed for: the target node's casper.shard-name
+    #[arg(long = "shard-id", env = "FIREFLY_SHARD_ID", default_value = crate::deploy::DEFAULT_SHARD_ID)]
+    pub shard_id: String,
 
     /// Expiration timestamp in milliseconds (Unix epoch). Deploy becomes invalid after this time.
     /// Use 0 or omit for no expiration.
@@ -167,19 +418,76 @@ pub struct DeployAndWaitArgs {
     pub expires_in: Option<u64>,
 }
 
+impl DeployOptionsArgs {
+    /// The deploy options these flags describe, with the command's phlo limit.
+    pub fn options(&self, phlo_limit: u64) -> crate::deploy::DeployOptions {
+        let expiration = match (self.expiration, self.expires_in) {
+            (Some(at), _) => Some(at).filter(|at| *at != 0),
+            (None, Some(seconds)) => Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("the system clock is set before 1970")
+                    .as_millis() as i64
+                    + seconds as i64 * 1000,
+            ),
+            (None, None) => None,
+        };
+        crate::deploy::DeployOptions {
+            phlo_limit,
+            phlo_price: self.phlo_price,
+            expiration,
+            timestamp: None,
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+pub struct DeployAndWaitArgs {
+    /// Rholang file to deploy
+    #[arg(short, long)]
+    pub file: String,
+
+    #[command(flatten)]
+    pub key: KeyArgs,
+
+    #[command(flatten)]
+    pub wait: DeployWaitArgs,
+
+    /// Most phlo the deploy may spend
+    #[arg(long = "phlo-limit", default_value_t = crate::deploy::DEFAULT_PHLO_LIMIT)]
+    pub phlo_limit: u64,
+
+    /// Also propose a block after deploy
+    #[arg(long, default_value_t = false)]
+    pub propose: bool,
+
+    /// Seconds between finalization status polls
+    #[arg(long = "check-interval", default_value_t = 2)]
+    pub check_interval: u64,
+}
+
+#[derive(Parser, Debug)]
+pub struct GetDataArgs {
+    /// Deploy ID (hex) to read data from
+    #[arg(short = 'd', long = "deploy-id")]
+    pub deploy_id: String,
+
+    /// Block hash containing the deploy
+    #[arg(short = 'b', long = "block-hash")]
+    pub block_hash: String,
+
+    #[command(flatten)]
+    pub node: GrpcNodeArgs,
+}
+
 #[derive(Parser, Debug)]
 pub struct GetDeployArgs {
     /// Deploy ID to retrieve
     #[arg(short = 'd', long = "deploy-id")]
     pub deploy_id: String,
 
-    /// Node hostname
-    #[arg(short = 'H', long = "host", default_value = "localhost")]
-    pub host: String,
-
-    /// HTTP port for API queries
-    #[arg(long = "http-port", default_value_t = 40413)]
-    pub http_port: u16,
+    #[command(flatten)]
+    pub node: HttpNodeArgs,
 
     /// Output format (json, pretty, summary)
     #[arg(short = 'f', long = "format", default_value = "pretty")]
@@ -190,6 +498,21 @@ pub struct GetDeployArgs {
     pub verbose: bool,
 }
 
+/// Arguments for deploy-status command
+#[derive(Parser)]
+pub struct DeployStatusArgs {
+    /// Deploy signature in hex (with or without 0x prefix)
+    #[arg(short = 's', long = "sig")]
+    pub sig: String,
+
+    #[command(flatten)]
+    pub node: HttpNodeArgs,
+
+    /// Output format (json, pretty)
+    #[arg(short = 'f', long = "format", default_value = "pretty")]
+    pub format: String,
+}
+
 /// Arguments for deploy and full-deploy commands
 #[derive(Parser)]
 pub struct DeployArgs {
@@ -197,53 +520,39 @@ pub struct DeployArgs {
     #[arg(short, long)]
     pub file: PathBuf,
 
-    /// Private key in hex format
-    #[arg(
-        long,
-        default_value = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657"
-    )]
-    pub private_key: String,
+    #[command(flatten)]
+    pub key: KeyArgs,
 
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
+    #[command(flatten)]
+    pub node: GrpcNodeArgs,
 
-    /// gRPC port number
-    #[arg(short, long, default_value_t = 40412)]
-    pub grpc_port: u16,
+    /// Most phlo the deploy may spend
+    #[arg(long = "phlo-limit", default_value_t = crate::deploy::DEFAULT_PHLO_LIMIT)]
+    pub phlo_limit: u64,
 
-    /// Use bigger phlo limit
-    #[arg(short, long, default_value_t = false)]
-    pub bigger_phlo: bool,
-
-    /// Expiration timestamp in milliseconds (Unix epoch). Deploy becomes invalid after this time.
-    /// Use 0 or omit for no expiration.
-    #[arg(long)]
-    pub expiration: Option<i64>,
-
-    /// Expiration duration in seconds from now. Deploy becomes invalid after this duration.
-    /// Mutually exclusive with --expiration.
-    #[arg(long, conflicts_with = "expiration")]
-    pub expires_in: Option<u64>,
+    #[command(flatten)]
+    pub deploy: DeployOptionsArgs,
 }
 
-/// Arguments for propose command
+/// A node's internal gRPC API, the only one that serves propose.
+pub const DEFAULT_INTERNAL_GRPC_URL: &str = "http://localhost:40402";
+
+/// Arguments for propose command. Propose is served on the node's internal
+/// gRPC API, not the external one deploys use.
 #[derive(Parser)]
 pub struct ProposeArgs {
-    /// Private key in hex format
-    #[arg(
-        long,
-        default_value = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657"
-    )]
-    pub private_key: String,
+    /// Node's internal gRPC endpoint, http:// or https://, with no path
+    #[arg(id = "internal_grpc", long = "grpc", env = "FIREFLY_INTERNAL_GRPC_URL", default_value = DEFAULT_INTERNAL_GRPC_URL, value_parser = parse_endpoint)]
+    pub grpc: Endpoint,
 
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
+    #[command(flatten)]
+    pub transport: TransportArgs,
+}
 
-    /// gRPC port number
-    #[arg(short, long, default_value_t = 40412)]
-    pub grpc_port: u16,
+impl ProposeArgs {
+    pub fn api(&self) -> CliResult<F1r3flyApi> {
+        Ok(F1r3flyApi::new(self.transport.apply(&self.grpc)?)?)
+    }
 }
 
 /// Arguments for is-finalized command
@@ -253,13 +562,8 @@ pub struct IsFinalizedArgs {
     #[arg(short, long)]
     pub block_hash: String,
 
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// gRPC port number
-    #[arg(short, long, default_value_t = 40412)]
-    pub grpc_port: u16,
+    #[command(flatten)]
+    pub node: GrpcNodeArgs,
 
     /// Maximum number of retry attempts
     #[arg(short, long, default_value_t = 12)]
@@ -270,27 +574,15 @@ pub struct IsFinalizedArgs {
     pub retry_delay: u64,
 }
 
-/// Arguments for exploratory-deploy command
+/// Arguments for exploratory-deploy command. Only a read-only node serves it.
 #[derive(Parser)]
 pub struct ExploratoryDeployArgs {
     /// Path to the Rholang file to execute
     #[arg(short, long)]
     pub file: PathBuf,
 
-    /// Private key in hex format
-    #[arg(
-        long,
-        default_value = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657"
-    )]
-    pub private_key: String,
-
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// gRPC port number
-    #[arg(short, long, default_value_t = 40412)]
-    pub grpc_port: u16,
+    #[command(flatten)]
+    pub node: ReadOnlyGrpcArgs,
 
     /// Block hash to use as reference (optional)
     #[arg(short, long)]
@@ -301,16 +593,36 @@ pub struct ExploratoryDeployArgs {
     pub use_pre_state: bool,
 }
 
+/// Arguments for estimate-cost command
+#[derive(Parser)]
+pub struct EstimateCostArgs {
+    #[arg(short, long)]
+    pub file: PathBuf,
+
+    #[command(flatten)]
+    pub node: HttpNodeArgs,
+
+    /// Block hash to estimate against (optional)
+    #[arg(long = "block-hash")]
+    pub block_hash: Option<String>,
+
+    /// Hex-encoded 65-byte uncompressed secp256k1 public key (04-prefixed).
+    /// Supplying this ensures the cost estimate accounts for identity-dependent
+    /// terms (e.g. vault transfers). Without it, the deployer is derived from
+    /// the signing key when one is configured, and the estimate may otherwise
+    /// be significantly lower than the real deploy cost.
+    #[arg(long)]
+    pub deployer: Option<String>,
+
+    #[command(flatten)]
+    pub key: KeyArgs,
+}
+
 /// Arguments for generate-public-key command
 #[derive(Parser)]
 pub struct GeneratePublicKeyArgs {
-    /// Private key in hex format
-    #[arg(
-        short,
-        long,
-        default_value = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657"
-    )]
-    pub private_key: String,
+    #[command(flatten)]
+    pub key: KeyArgs,
 
     /// Output public key in compressed format (shorter)
     #[arg(short, long, default_value_t = false)]
@@ -336,41 +648,20 @@ pub struct GenerateKeyPairArgs {
 /// Arguments for generate-vault-address command
 #[derive(Parser)]
 pub struct GenerateVaultAddressArgs {
-    /// Public key in hex format (uncompressed format preferred)
-    #[arg(short, long, conflicts_with = "private_key")]
+    /// Public key in hex format (uncompressed format preferred). Without it,
+    /// the public key is derived from the signing key
+    #[arg(short, long, conflicts_with = "private_key_file")]
     pub public_key: Option<String>,
 
-    /// Private key in hex format (will derive public key from this)
-    #[arg(
-        long,
-        default_value = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657",
-        conflicts_with = "public_key"
-    )]
-    pub private_key: Option<String>,
-}
-
-/// Arguments for HTTP-based commands (status, bonds, metrics)
-#[derive(Parser)]
-pub struct HttpArgs {
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// HTTP port number (not gRPC port)
-    #[arg(long, default_value_t = 40453)]
-    pub http_port: u16,
+    #[command(flatten)]
+    pub key: KeyArgs,
 }
 
 /// Arguments for blocks command
 #[derive(Parser)]
 pub struct BlocksArgs {
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// HTTP port number (not gRPC port)
-    #[arg(long, default_value_t = 40413)]
-    pub http_port: u16,
+    #[command(flatten)]
+    pub node: HttpNodeArgs,
 
     /// Number of recent blocks to fetch (default: 5)
     #[arg(short, long, default_value_t = 5)]
@@ -384,36 +675,19 @@ pub struct BlocksArgs {
 /// Arguments for show-main-chain command
 #[derive(Parser)]
 pub struct ShowMainChainArgs {
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// gRPC port number
-    #[arg(short, long, default_value_t = 40412)]
-    pub grpc_port: u16,
+    #[command(flatten)]
+    pub node: GrpcNodeArgs,
 
     /// Number of blocks to fetch from main chain (default: 10)
     #[arg(short, long, default_value_t = 10)]
     pub depth: u32,
-
-    /// Private key in hex format (required for gRPC)
-    #[arg(
-        long,
-        default_value = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657"
-    )]
-    pub private_key: String,
 }
 
 /// Arguments for get-blocks-by-height command
 #[derive(Parser)]
 pub struct GetBlocksByHeightArgs {
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// gRPC port number
-    #[arg(short, long, default_value_t = 40412)]
-    pub grpc_port: u16,
+    #[command(flatten)]
+    pub node: GrpcNodeArgs,
 
     /// Start block number (inclusive)
     #[arg(short, long)]
@@ -422,41 +696,24 @@ pub struct GetBlocksByHeightArgs {
     /// End block number (inclusive)
     #[arg(short, long)]
     pub end_block_number: i64,
-
-    /// Private key in hex format (required for gRPC)
-    #[arg(
-        long,
-        default_value = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657"
-    )]
-    pub private_key: String,
 }
 
-/// Arguments for wallet-balance command
+/// Arguments for wallet-balance command. Only a read-only node serves it.
 #[derive(Parser)]
 pub struct WalletBalanceArgs {
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// gRPC port number (requires read-only node)
-    #[arg(short, long, default_value_t = 40452)]
-    pub grpc_port: u16,
+    #[command(flatten)]
+    pub node: ReadOnlyHttpArgs,
 
     /// Wallet address to check balance for
     #[arg(short = 'a', long)]
     pub address: String,
 }
 
-/// Arguments for bond-status command
+/// Arguments for bond-status command. Any node serves it.
 #[derive(Parser)]
 pub struct BondStatusArgs {
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// HTTP port number (same as other inspection commands)
-    #[arg(long, default_value_t = 40413)]
-    pub http_port: u16,
+    #[command(flatten)]
+    pub node: HttpNodeArgs,
 
     /// Public key to check bond status for
     #[arg(short = 'k', long)]
@@ -466,79 +723,57 @@ pub struct BondStatusArgs {
 /// Arguments for bond-validator command
 #[derive(Parser)]
 pub struct BondValidatorArgs {
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// gRPC port number for deploy
-    #[arg(short, long, default_value_t = 40412)]
-    pub grpc_port: u16,
-
-    /// HTTP port for status queries
-    #[arg(long = "http-port", default_value_t = 40413)]
-    pub http_port: u16,
+    #[command(flatten)]
+    pub wait: DeployWaitArgs,
 
     /// Stake amount for the validator (required)
     #[arg(short, long)]
-    pub stake: u64,
+    pub stake: String,
 
-    /// Private key for signing the deploy (hex format) - determines which validator gets bonded
-    #[arg(long)]
-    pub private_key: String,
+    /// Most phlo the deploy may spend
+    #[arg(long = "phlo-limit", default_value_t = crate::pos::POS_CALL_PHLO_LIMIT)]
+    pub phlo_limit: u64,
+
+    #[command(flatten)]
+    pub key: KeyArgs,
 
     /// Also propose a block after bonding
     #[arg(long, default_value_t = false, action = ArgAction::Set, value_parser = clap::value_parser!(bool))]
     pub propose: bool,
 
-    /// Maximum wait time in seconds for deploy finalization
-    #[arg(long = "max-wait", default_value_t = 300)]
-    pub max_wait: u64,
+    /// Check interval in seconds for deploy status
+    #[arg(long = "check-interval", default_value_t = 5)]
+    pub check_interval: u64,
+}
+
+/// Arguments for unbond-validator command
+#[derive(Parser)]
+pub struct UnbondValidatorArgs {
+    #[command(flatten)]
+    pub wait: DeployWaitArgs,
+
+    #[command(flatten)]
+    pub key: KeyArgs,
+
+    /// Most phlo the deploy may spend
+    #[arg(long = "phlo-limit", default_value_t = crate::pos::POS_CALL_PHLO_LIMIT)]
+    pub phlo_limit: u64,
 
     /// Check interval in seconds for deploy status
     #[arg(long = "check-interval", default_value_t = 5)]
     pub check_interval: u64,
-
-    /// Observer node host for finalization checks (falls back to main host if not specified)
-    #[arg(long = "observer-host")]
-    pub observer_host: Option<String>,
-
-    /// Observer node gRPC port for finalization checks (falls back to 40452 if not specified)
-    #[arg(long = "observer-grpc-port")]
-    pub observer_grpc_port: Option<u16>,
-
-    /// Expiration timestamp in milliseconds (Unix epoch). Deploy becomes invalid after this time.
-    /// Use 0 or omit for no expiration.
-    #[arg(long)]
-    pub expiration: Option<i64>,
-
-    /// Expiration duration in seconds from now. Deploy becomes invalid after this duration.
-    /// Mutually exclusive with --expiration.
-    #[arg(long, conflicts_with = "expiration")]
-    pub expires_in: Option<u64>,
 }
 
 /// Arguments for network-health command
 #[derive(Parser)]
 pub struct NetworkHealthArgs {
-    /// Check standard F1r3fly shard ports (bootstrap, validator1, validator2, observer)
-    #[arg(short, long, default_value_t = true, action = ArgAction::Set, value_parser = clap::value_parser!(bool))]
-    pub standard_ports: bool,
+    /// HTTP endpoint of a node to check; repeat it for each node. Without any,
+    /// the nodes of a single-host Docker shard on localhost are checked.
+    #[arg(long = "http", value_parser = parse_endpoint)]
+    pub nodes: Vec<Endpoint>,
 
-    /// Additional custom ports to check (comma-separated, e.g. "60503,70503")
-    #[arg(short, long)]
-    pub custom_ports: Option<String>,
-
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// Enable recursive peer discovery to find all peers in the network
-    #[arg(short, long)]
-    pub recursive: bool,
-
-    /// Maximum number of unique peers to discover (-1 or 0 means no limit)
-    #[arg(short = 'n', long, default_value = "20")]
-    pub max_peers: i32,
+    #[command(flatten)]
+    pub transport: TransportArgs,
 
     /// Print more details about the results
     #[arg(short, long)]
@@ -547,17 +782,6 @@ pub struct NetworkHealthArgs {
     /// Print underlying HTTP requests and responses
     #[arg(long)]
     pub debug: bool,
-}
-
-
-pub struct WaitArgs {
-    pub max_attempts: u32,
-    pub check_interval: u64,
-
-    pub http_node_args: HttpArgs,
-
-    pub observer_host: String,
-    pub observer_grpc_port: u16,
 }
 
 /// Arguments for transfer command
@@ -569,60 +793,28 @@ pub struct TransferArgs {
 
     /// Amount to transfer
     #[arg(short, long)]
-    pub amount: u64,
+    pub amount: String,
+    /// Treat --amount as whole tokens, scaled by the native token's decimals from node status (default: base units / dust)
+    #[arg(short = 'd', long = "whole-tokens", default_value_t = false)]
+    pub whole_tokens: bool,
 
-    /// Private key for signing the transfer (hex format)
-    #[arg(
-        long,
-        default_value = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657"
-    )]
-    pub private_key: String,
+    #[command(flatten)]
+    pub key: KeyArgs,
 
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
+    #[command(flatten)]
+    pub wait: DeployWaitArgs,
 
-    /// gRPC port number for deploy
-    #[arg(short, long, default_value_t = 40412)]
-    pub grpc_port: u16,
-
-    /// HTTP port for status queries
-    #[arg(long = "http-port", default_value_t = 40413)]
-    pub http_port: u16,
-
-    /// Use bigger phlo limit (recommended for transfers)
-    #[arg(short, long, default_value_t = true)]
-    pub bigger_phlo: bool,
+    /// Most phlo the deploy may spend
+    #[arg(long = "phlo-limit", default_value_t = crate::vault::TRANSFER_PHLO_LIMIT)]
+    pub phlo_limit: u64,
 
     /// Also propose a block after transfer
     #[arg(long, default_value_t = false, action = ArgAction::Set, value_parser = clap::value_parser!(bool))]
     pub propose: bool,
 
-    /// Maximum wait time in seconds for deploy finalization
-    #[arg(long = "max-wait", default_value_t = 300)]
-    pub max_wait: u64,
-
     /// Check interval in seconds for deploy status
     #[arg(long = "check-interval", default_value_t = 5)]
     pub check_interval: u64,
-
-    /// Observer node host for finalization checks (falls back to main host if not specified)
-    #[arg(long = "observer-host")]
-    pub observer_host: Option<String>,
-
-    /// Observer node gRPC port for finalization checks (falls back to 40452 if not specified)
-    #[arg(long = "observer-grpc-port")]
-    pub observer_grpc_port: Option<u16>,
-
-    /// Expiration timestamp in milliseconds (Unix epoch). Deploy becomes invalid after this time.
-    /// Use 0 or omit for no expiration.
-    #[arg(long)]
-    pub expiration: Option<i64>,
-
-    /// Expiration duration in seconds from now. Deploy becomes invalid after this duration.
-    /// Mutually exclusive with --expiration.
-    #[arg(long, conflicts_with = "expiration")]
-    pub expires_in: Option<u64>,
 }
 
 /// Arguments for load-test command
@@ -637,31 +829,26 @@ pub struct LoadTestArgs {
     pub num_tests: u32,
 
     /// Amount per transfer
-    #[arg(long, default_value_t = 1)]
-    pub amount: u64,
+    #[arg(long, default_value = "1")]
+    pub amount: String,
+
+    /// Treat --amount as whole tokens, scaled by the native token's decimals from node status (default: base units / dust)
+    #[arg(short = 'd', long = "whole-tokens", default_value_t = false)]
+    pub whole_tokens: bool,
 
     /// Seconds between tests
     #[arg(long, default_value_t = 10)]
     pub interval: u64,
 
-    /// Private key for signing (hex format)
-    #[arg(
-        long,
-        default_value = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657"
-    )]
-    pub private_key: String,
+    #[command(flatten)]
+    pub key: KeyArgs,
 
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
+    #[command(flatten)]
+    pub node: NodeArgs,
 
-    /// gRPC port number
-    #[arg(short, long, default_value_t = 40412)]
-    pub port: u16,
-
-    /// HTTP port for status queries
-    #[arg(long = "http-port", default_value_t = 40413)]
-    pub http_port: u16,
+    /// HTTP endpoint of a read-only node, for balance queries
+    #[arg(long = "readonly-http", env = "FIREFLY_READONLY_HTTP_URL", value_parser = parse_endpoint)]
+    pub readonly_http: Endpoint,
 
     /// Check interval in seconds for deploy status (fast mode)
     #[arg(long = "check-interval", default_value_t = 1)]
@@ -671,10 +858,6 @@ pub struct LoadTestArgs {
     #[arg(long = "chain-depth", default_value_t = 200)]
     pub chain_depth: u32,
 
-    /// Read-only gRPC port for balance queries (requires read-only node)
-    #[arg(long = "readonly-port", default_value_t = 40452)]
-    pub readonly_port: u16,
-
     /// Maximum time in seconds to wait for block inclusion
     #[arg(long = "inclusion-timeout", default_value_t = 120)]
     pub inclusion_timeout: u64,
@@ -682,6 +865,13 @@ pub struct LoadTestArgs {
     /// Maximum time in seconds to wait for block finalization
     #[arg(long = "finalization-timeout", default_value_t = 120)]
     pub finalization_timeout: u64,
+
+    /// Most phlo each transfer deploy may spend
+    #[arg(long = "phlo-limit", default_value_t = crate::vault::TRANSFER_PHLO_LIMIT)]
+    pub phlo_limit: u64,
+
+    #[command(flatten)]
+    pub deploy: DeployOptionsArgs,
 }
 
 /// Arguments for validator-status command
@@ -691,91 +881,12 @@ pub struct ValidatorStatusArgs {
     #[arg(short = 'k', long)]
     pub public_key: String,
 
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
+    /// Most recent heights to look for blocks the validator authored
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
+    pub window: u32,
 
-    /// gRPC port number (use 40452 for observer/read-only node)
-    #[arg(short='p', long, default_value_t = 40452)]
-    pub grpc_port: u16,
-
-    /// HTTP port number for explore-deploy queries
-    #[arg(long = "http-port", default_value_t = 40453)]
-    pub http_port: u16,
-}
-
-/// Arguments for PoS contract query commands (epoch-info, network-consensus, epoch-rewards)
-#[derive(Parser)]
-pub struct PosQueryArgs {
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// gRPC port number (use 40452 for observer/read-only node)
-    #[arg(short='p', long, default_value_t = 40452)]
-    pub grpc_port: u16,
-
-    #[arg(long = "http-port")]
-    pub http_port: Option<u16>,
-}
-
-impl WaitArgs {
-    pub fn from_transfer_args(a: &TransferArgs) -> Self {
-        Self {
-            max_attempts: (a.max_wait / a.check_interval) as u32,
-            check_interval: a.check_interval,
-            http_node_args: {
-                HttpArgs {
-                    host: a.host.clone(),
-                    http_port: a.http_port,
-                }
-            },
-            observer_host: a.observer_host.clone().unwrap_or(a.host.clone()),
-            observer_grpc_port: a.observer_grpc_port.unwrap_or(a.grpc_port),
-        }
-    }
-
-    pub fn from_bond_validator_args(a: &BondValidatorArgs) -> Self {
-        Self {
-            max_attempts: (a.max_wait / a.check_interval) as u32,
-            check_interval: a.check_interval,
-            http_node_args: {
-                HttpArgs {
-                    host: a.host.clone(),
-                    http_port: a.http_port,
-                }
-            },
-            observer_host: a.observer_host.clone().unwrap_or(a.host.clone()),
-            observer_grpc_port: a.observer_grpc_port.unwrap_or(a.grpc_port),
-        }
-    }
-
-    pub fn from_deploy_args(a: &DeployAndWaitArgs) -> Self {
-        Self {
-            max_attempts: (a.max_wait / a.check_interval) as u32,
-            check_interval: a.check_interval,
-            http_node_args: {
-                HttpArgs {
-                    host: a.host.clone(),
-                    http_port: a.http_port,
-                }
-            },
-            observer_host: a.observer_host.clone().unwrap_or(a.host.clone()),
-            observer_grpc_port: a.observer_grpc_port.unwrap_or(a.grpc_port),
-        }
-    }
-}
-
-impl IsFinalizedArgs {
-    pub fn from_wait_args(block_hash: String, a: &WaitArgs) -> Self {
-        Self {
-            block_hash,
-            host: a.observer_host.clone(),
-            grpc_port: a.observer_grpc_port,
-            max_attempts: a.max_attempts,
-            retry_delay: a.check_interval,
-        }
-    }
+    #[command(flatten)]
+    pub node: ReadOnlyHttpArgs,
 }
 
 /// Arguments for get-node-id command
@@ -806,18 +917,13 @@ pub struct GetNodeIdArgs {
     pub discovery_port: u16,
 }
 
-/// Arguments for watch-blocks command
+/// Arguments for watch-events command
 #[derive(Parser, Debug)]
-pub struct WatchBlocksArgs {
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
+pub struct WatchEventsArgs {
+    #[command(flatten)]
+    pub node: HttpNodeArgs,
 
-    /// HTTP port number for WebSocket connection
-    #[arg(long, default_value_t = 40403)]
-    pub http_port: u16,
-
-    /// Filter events by type: "created", "added", or "finalized"
+    /// Filter events by type: created, added, finalized (or finalised), transfers, genesis, lifecycle
     #[arg(short, long)]
     pub filter: Option<String>,
 
@@ -826,19 +932,12 @@ pub struct WatchBlocksArgs {
     pub retry_forever: bool,
 }
 
+/// Arguments for dag. Blocks are read from, and live events followed on, the
+/// one HTTP endpoint.
 #[derive(Parser, Debug)]
 pub struct DagArgs {
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// HTTP port for block queries
-    #[arg(long, default_value_t = 40413)]
-    pub http_port: u16,
-
-    /// WebSocket port for real-time events
-    #[arg(long, default_value_t = 40403)]
-    pub ws_port: u16,
+    #[command(flatten)]
+    pub node: HttpNodeArgs,
 
     /// Initial number of blocks to load
     #[arg(short, long, default_value_t = 50)]
@@ -859,15 +958,157 @@ pub struct BlockTransfersArgs {
     /// Block hash to get transfers from
     pub block_hash: String,
 
-    /// Host address
-    #[arg(short = 'H', long, default_value = "localhost")]
-    pub host: String,
-
-    /// HTTP port number
-    #[arg(short, long, default_value_t = 40403)]
-    pub port: u16,
+    #[command(flatten)]
+    pub node: ReadOnlyHttpArgs,
 
     /// Show all deploys, not just those with transfers
     #[arg(long = "all-deploys", default_value_t = false)]
     pub all_deploys: bool,
+
+    /// Maximum seconds to wait for the node to produce the block's transfer report
+    #[arg(long = "max-wait", default_value_t = 60)]
+    pub max_wait: u64,
+}
+
+#[cfg(test)]
+mod bigint_tests {
+    use super::*;
+
+    #[test]
+    fn transfer_keeps_raw_units_default_and_whole_token_flag() {
+        let raw = TransferArgs::try_parse_from([
+            "transfer",
+            "--to-address",
+            "recipient",
+            "--amount",
+            "18446744073709551616",
+        ])
+        .unwrap();
+        assert_eq!(raw.amount, "18446744073709551616");
+        assert!(!raw.whole_tokens);
+        let tokens = TransferArgs::try_parse_from([
+            "transfer",
+            "--to-address",
+            "recipient",
+            "--amount",
+            "1.000000000000000001",
+            "--whole-tokens",
+        ])
+        .unwrap();
+        assert_eq!(tokens.amount, "1.000000000000000001");
+        assert!(tokens.whole_tokens);
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn every_command_parses_without_conflicting_flags() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    fn status(args: &[&str]) -> Result<HttpNodeArgs, clap::Error> {
+        let argv = ["node_cli", "status"].iter().chain(args);
+        match Cli::try_parse_from(argv)?.command {
+            Commands::Status(args) => Ok(args),
+            _ => unreachable!("parsed the status command"),
+        }
+    }
+
+    #[test]
+    fn timeouts_reach_the_endpoint_and_zero_is_refused() {
+        let args = status(&[
+            "--http",
+            "https://proxy.example/node1",
+            "--connect-timeout",
+            "3",
+            "--timeout",
+            "120",
+        ])
+        .unwrap();
+        let endpoint = args.transport.apply(&args.http).unwrap();
+        assert_eq!(endpoint.connect_timeout(), Duration::from_secs(3));
+        assert_eq!(endpoint.request_timeout(), Duration::from_secs(120));
+        assert_eq!(endpoint.to_string(), "https://proxy.example/node1");
+
+        let defaults = status(&[]).unwrap();
+        let endpoint = defaults.transport.apply(&defaults.http).unwrap();
+        assert_eq!(
+            endpoint.request_timeout(),
+            crate::endpoint::DEFAULT_REQUEST_TIMEOUT
+        );
+
+        assert!(status(&["--timeout", "0"]).is_err());
+    }
+
+    #[test]
+    fn a_grpc_endpoint_with_a_path_is_refused() {
+        let Commands::Propose(args) =
+            Cli::try_parse_from(["node_cli", "propose", "--grpc", "http://localhost:40402/x"])
+                .unwrap()
+                .command
+        else {
+            unreachable!("parsed the propose command")
+        };
+        assert!(args.api().is_err());
+    }
+
+    #[test]
+    fn propose_defaults_to_the_internal_api() {
+        let Commands::Propose(args) = Cli::try_parse_from(["node_cli", "propose"])
+            .unwrap()
+            .command
+        else {
+            unreachable!("parsed the propose command")
+        };
+        assert_eq!(args.grpc.to_string(), DEFAULT_INTERNAL_GRPC_URL);
+    }
+
+    #[test]
+    fn read_only_queries_need_an_explicit_endpoint() {
+        for args in [
+            &["node_cli", "bonds"][..],
+            &["node_cli", "epoch-info"],
+            &["node_cli", "wallet-balance", "-a", "1111x"],
+            &["node_cli", "exploratory-deploy", "-f", "q.rho"],
+            &["node_cli", "validator-status", "-k", "04ab"],
+            &["node_cli", "block-transfers", "abcd"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?} was accepted");
+        }
+        assert!(
+            Cli::try_parse_from(["node_cli", "bonds", "--http", "http://observer:40453"]).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_ca_with_a_plaintext_endpoint_is_refused() {
+        let ca = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let dir = std::env::temp_dir().join(format!("node-cli-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ca.pem");
+        std::fs::write(&path, ca.cert.pem()).unwrap();
+
+        let args = status(&[
+            "--http",
+            "http://localhost:40403",
+            "--ca-cert",
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(args.transport.apply(&args.http).is_err());
+        let args = status(&[
+            "--http",
+            "https://localhost:40403",
+            "--ca-cert",
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(args.transport.apply(&args.http).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

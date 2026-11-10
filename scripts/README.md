@@ -1,56 +1,6 @@
 # F1R3FLY Testing Tools
 
-## Smoke Test
-
-Comprehensive test suite that validates all rust-client commands against a running F1r3fly node.
-
-### Usage
-
-```bash
-# Basic usage (localhost with default ports)
-./scripts/smoke_test.sh
-
-# Custom host/ports
-./scripts/smoke_test.sh localhost 40402 40403
-
-# Run against a shard with separate observer node
-./scripts/smoke_test.sh localhost 40412 40413 40452
-
-# Run with custom private key
-./scripts/smoke_test.sh localhost 40402 40403 40402 YOUR_PRIVATE_KEY
-```
-
-### Arguments
-
-```bash
-./scripts/smoke_test.sh [host] [grpc_port] [http_port] [observer_grpc_port] [private_key]
-```
-
-| Argument | Description | Default |
-|----------|-------------|---------|
-| `host` | Node hostname | localhost |
-| `grpc_port` | gRPC port for deploy/propose operations | 40402 |
-| `http_port` | HTTP port for status/query operations | 40403 |
-| `observer_grpc_port` | Observer gRPC port for finalization checks | same as grpc_port |
-| `private_key` | Private key for signing transactions | genesis key |
-
-### What's Tested
-
-The smoke test validates 30+ commands across these categories:
-
-| Category | Commands |
-|----------|----------|
-| **Deploy** | deploy, deploy-and-wait, is-finalized, exploratory-deploy |
-| **Crypto** | generate-public-key, generate-key-pair, generate-rev-address, get-node-id |
-| **Node Inspection** | status, blocks, bonds, active-validators, metrics, last-finalized-block |
-| **gRPC Queries** | show-main-chain, get-blocks-by-height, wallet-balance |
-| **Network** | network-health, bond-status |
-| **Transfer** | transfer, get-deploy |
-| **PoS Queries** | epoch-info, epoch-rewards, validator-status, network-consensus |
-| **Streaming** | watch-blocks (verifies Block Created, Added, and Finalized events) |
-| **Load Testing** | load-test (runs 3 transfers, requires 100% finalization) |
-
----
+Command-level testing lives in the integration suite; see [docs/testing.md](../docs/testing.md).
 
 ## load-test Command
 
@@ -60,11 +10,15 @@ Native Rust command for testing orphan rates by sending multiple transfers with 
 
 ```bash
 # Basic usage (20 tests, 1 REV, 10s interval)
-cargo run -- load-test --to-address "111129p33f7vaRrpLqK8Nr35Y2aacAjrR5pd6PCzqcdrMuPHzymczH"
+cargo run -- load-test --to-address "111129p33f7vaRrpLqK8Nr35Y2aacAjrR5pd6PCzqcdrMuPHzymczH" \
+  --grpc http://localhost:40412 --http http://localhost:40413 \
+  --readonly-http http://localhost:40453
 
 # Custom configuration
 cargo run -- load-test \
   --to-address "111129p33f7vaRrpLqK8Nr35Y2aacAjrR5pd6PCzqcdrMuPHzymczH" \
+  --grpc http://localhost:40412 --http http://localhost:40413 \
+  --readonly-http http://localhost:40453 \
   --num-tests 50 \
   --amount 5 \
   --interval 15 \
@@ -75,14 +29,15 @@ cargo run -- load-test \
 
 - `--to-address` - Recipient address (required)
 - `--num-tests` - Number of transfers (default: 20)
-- `--amount` - REV per transfer (default: 1)
+- `--amount` - Base units (dust) per transfer (default: 1); `--whole-tokens`/`-d` treats it as whole tokens
 - `--interval` - Seconds between tests (default: 10)
 - `--check-interval` - Fast polling interval (default: 1s)
 - `--chain-depth` - Main chain depth for orphan check (default: 200)
-- `--private-key` - Signing key (default: test key)
-- `-H, --host` - Node host (default: localhost)
-- `-p, --port` - gRPC port (default: 40412)
-- `--http-port` - HTTP port (default: 40413)
+- `--private-key-file` - File holding the signing key's hex, not readable by group or others (or set `FIREFLY_PRIVATE_KEY_FILE` or `FIREFLY_PRIVATE_KEY`); required
+- `--grpc` - gRPC endpoint URL (default: `http://localhost:40401`) — must be a bonded validator
+- `--http` - HTTP endpoint URL of the same node (default: `http://localhost:40403`)
+- `--readonly-http` - HTTP endpoint URL of a read-only node for balance checks (required)
+- `--ca-cert`, `--connect-timeout`, `--timeout` - TLS trust and timeouts, as for every command
 
 ### Features
 
@@ -126,10 +81,10 @@ Check interval: 1s (fast mode)
 
 **Light testing (devnet):**
 ```bash
-cargo run -- load-test --to-address "111..." --num-tests 10 --amount 1 --interval 15
+cargo run -- load-test --to-address "111..." --readonly-http http://localhost:40453 --num-tests 10 --amount 1 --interval 15
 ```
 
 **Performance testing:**
 ```bash
-cargo run -- load-test --to-address "111..." --num-tests 50 --amount 1 --interval 5
+cargo run -- load-test --to-address "111..." --readonly-http http://localhost:40453 --num-tests 50 --amount 1 --interval 5
 ```
