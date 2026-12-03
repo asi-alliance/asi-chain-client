@@ -65,6 +65,10 @@ impl F1r3flyApi {
             ExploratoryDeployResponseMessage::Error(error) => {
                 Err(rejected("the exploratory deploy", &error))
             }
+            ExploratoryDeployResponseMessage::Pruned(error) => Err(Error::decode(
+                "exploratory deploy",
+                format!("State pruned: {error:?}"),
+            )),
             ExploratoryDeployResponseMessage::Result(result) => {
                 let block = result.block.ok_or_else(|| {
                     Error::decode(
@@ -116,6 +120,10 @@ impl F1r3flyApi {
             Some(rho_data_response::Message::Error(error)) => {
                 Err(rejected("the getDataAtName read", &error))
             }
+            Some(rho_data_response::Message::Pruned(error)) => Err(Error::decode(
+                "getDataAtName",
+                format!("State pruned: {error:?}"),
+            )),
             None => Err(Error::decode("getDataAtName response", "empty message")),
         }
     }

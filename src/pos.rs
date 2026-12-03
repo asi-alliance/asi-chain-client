@@ -13,7 +13,7 @@ use crate::f1r3fly_api::ExploratoryValues;
 use crate::rho_value::RhoValue;
 
 /// Phlo limit of a bond or withdrawal deploy.
-pub const POS_CALL_PHLO_LIMIT: u64 = 5_000_000_000;
+pub const POS_CALL_PHLO_LIMIT: u64 = 5_000_000;
 
 fn malformed(detail: impl std::fmt::Display) -> Error {
     Error::decode("PoS snapshot", detail)
@@ -179,32 +179,22 @@ fn map<T>(
 /// The PoS verdict goes to the deploy's `deployId` channel; read it with
 /// [`parse_pos_call_result`].
 pub fn build_bond_rholang(stake: &BigUint) -> Result<String> {
-    let stake = crate::vault::amount_literal(stake)?;
-    Ok(format!(
-        r#"new deployId(`rho:system:deployId`), deployerId(`rho:system:deployerId`), rl(`rho:registry:lookup`), poSCh, resultCh in {{
- rl!(`rho:system:pos`, *poSCh) |
- for (@(_, PoS) <- poSCh) {{
- @PoS!("bond", *deployerId, {stake}, *resultCh)
- }} |
- for (@result <- resultCh) {{
- deployId!(result)
- }}
-}}"#
-    ))
+    let stake = crate::vault::native_amount(stake)?;
+    f1r3fly_rholang::rust::interpreter::accounting::rev_stack::native::bond_term(stake)
+        .map_err(|e| Error::invalid("native bond", e))
 }
 
 /// Deploy term that withdraws the signing key's bond.
 ///
 /// The withdrawal applies at the next epoch boundary. The PoS verdict goes to the
 /// deploy's `deployId` channel; read it with [`parse_pos_call_result`].
-pub const WITHDRAW_RHOLANG: &str = r#"new deployId(`rho:system:deployId`), deployerId(`rho:system:deployerId`), rl(`rho:registry:lookup`), poSCh, resultCh in {
+pub const WITHDRAW_RHOLANG: &str = r#"new rb(`rho:rev:bond`), deployId(`rho:system:deployId`), deployerId(`rho:system:deployerId`), rl(`rho:registry:lookup`), poSCh, handleCh in {
+ rb!("handle", *deployerId, *handleCh) |
+ for (@(true, handle) <- handleCh) {
  rl!(`rho:system:pos`, *poSCh) |
- for (@(_, PoS) <- poSCh) {
- @PoS!("withdraw", *deployerId, *resultCh)
+ for (@(_, PoS) <- poSCh) { @PoS!("withdraw", handle, *deployId) }
  } |
- for (@result <- resultCh) {
- deployId!(result)
- }
+ for (@(false, message) <- handleCh) { deployId!((false, message)) }
 }"#;
 
 /// Interpret the `deployId` channel data of a PoS method call.
@@ -301,8 +291,9 @@ mod tests {
                 quarantine_end: 49610
             }
         );
-        let term = build_bond_rholang(&stake).unwrap();
-        assert!(term.contains(&format!("{stake}n")));
+        assert!(build_bond_rholang(&stake).is_err());
+        assert!(build_bond_rholang(&BigUint::from(i64::MAX as u64)).is_ok());
+        assert!(build_bond_rholang(&BigUint::from(0u8)).is_err());
         assert!(build_bond_rholang(&(BigUint::from(1u8) << 256usize)).is_err());
     }
 
@@ -510,15 +501,18 @@ mod tests {
     fn bond_term_passes_the_stake_to_pos() {
         let term = build_bond_rholang(&BigUint::from(1000u32)).unwrap();
         assert!(
-            term.contains(r#"@PoS!("bond", *deployerId, 1000, *resultCh)"#),
+            term.contains(r#"@PoS!("bond", receipt, 1000, *deployId, *deployId)"#),
             "{term}"
         );
-        assert!(term.contains("deployId!(result)"), "{term}");
+        assert!(
+            term.contains(r#"rb!("bond", (*deployerId, 1000), *bonded)"#),
+            "{term}"
+        );
     }
 
     #[test]
     fn withdraw_term_reports_the_pos_verdict() {
-        assert!(WITHDRAW_RHOLANG.contains(r#"@PoS!("withdraw", *deployerId, *resultCh)"#));
-        assert!(WITHDRAW_RHOLANG.contains("deployId!(result)"));
+        assert!(WITHDRAW_RHOLANG.contains(r#"@PoS!("withdraw", handle, *deployId)"#));
+        assert!(WITHDRAW_RHOLANG.contains(r#"rb!("handle", *deployerId, *handleCh)"#));
     }
 }

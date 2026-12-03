@@ -1,13 +1,15 @@
 //! Client for a node's HTTP API.
 
 use crate::deploy::SignedDeploy;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use f1r3fly_models::rust::casper::protocol::casper_message::DeployData;
+use f1r3fly_models::rust::deploy_request::DeployRequest;
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Endpoint;
 use crate::error::{Error, Result};
 use crate::f1r3fly_api::{
-    Balance, BlockRef, BlockSummary, DeployDetail, DeployFinalizationStatus, ExploratoryValues,
+    Balance, BlockRef, BlockSummary, DeployDetail, DeployExecution, DeployFinalizationStatus,
+    ExploratoryValues,
 };
 use crate::utils::http::{http_error, is_deploy_not_found, json, send, EXPLORATORY_RETRY_BACKOFF};
 
@@ -30,8 +32,10 @@ impl NodeHttp {
 
     pub async fn submit(&self, deploy: &SignedDeploy) -> Result<String> {
         let id = deploy.id();
-        let url = self.endpoint.join("/api/deploy/offered");
-        let body = serde_json::json!({"deployDataProtoBase64": STANDARD.encode(deploy.to_bytes())});
+        let url = self.endpoint.join("/api/deploy");
+        let signed = DeployData::from_proto(deploy.proto().clone())
+            .map_err(|e| Error::invalid("signed deploy", e))?;
+        let body = DeployRequest::from_signed(&signed);
         let response = send(self.client.post(&url).json(&body), &url).await?;
         if !response.status().is_success() {
             let error = http_error(response, &url).await;
@@ -47,6 +51,9 @@ impl NodeHttp {
             .await
             .map_err(|e| Error::transport(&url, e))?;
         let answered = serde_json::from_str::<String>(&text).unwrap_or(text);
+        let answered = answered
+            .rsplit_once("DeployId is:")
+            .map_or(answered.as_str(), |(_, id)| id);
         if answered.trim() != id {
             return Err(Error::decode(
                 "deploy response",
@@ -102,8 +109,35 @@ impl NodeHttp {
     }
 
     pub async fn get_deploy_detail(&self, deploy_id: &str) -> Result<Option<DeployDetail>> {
-        self.get_deploy_json(&format!("/api/deploy/{deploy_id}"), "deploy detail")
-            .await
+        let Some(mut detail): Option<DeployDetail> = self
+            .get_deploy_json(&format!("/api/deploy/{deploy_id}"), "deploy detail")
+            .await?
+        else {
+            return Ok(None);
+        };
+        let execution = self.execution_receipt(deploy_id).await?;
+        let receipt = execution.for_block(&detail.block_hash)?.ok_or_else(|| {
+            Error::decode("deploy detail", "execution is not available for this block")
+        })?;
+        detail.cost = receipt.cost()?;
+        detail.errored = receipt.outcome != "Completed";
+        detail.system_deploy_error = detail.errored.then(|| receipt.outcome.clone());
+        Ok(Some(detail))
+    }
+
+    pub async fn execution_receipt(&self, deploy_id: &str) -> Result<DeployExecution> {
+        let url = self
+            .endpoint
+            .join(&format!("/api/deploy/offered/{deploy_id}/receipt"));
+        let response = send(self.client.get(&url), &url).await?;
+        if !response.status().is_success() {
+            return Err(http_error(response, &url).await);
+        }
+        let execution: DeployExecution = json(response, &url, "execution receipt").await?;
+        if execution.deploy_id != deploy_id {
+            return Err(Error::decode("execution receipt", "deploy ID mismatch"));
+        }
+        Ok(execution)
     }
 
     pub async fn get_deploy_block_hash(&self, deploy_id: &str) -> Result<Option<String>> {
@@ -136,9 +170,24 @@ impl NodeHttp {
         if !response.status().is_success() {
             return Err(http_error(response, &url).await);
         }
-        json(response, &url, "deploy finalization status")
-            .await
-            .map(Some)
+        let mut status: DeployFinalizationStatus =
+            json(response, &url, "deploy finalization status").await?;
+        if status.state == "Finalized" {
+            let block_hash = status.latest_block_hash.as_deref().ok_or_else(|| {
+                Error::decode(
+                    "deploy finalization status",
+                    "finalized state lacks a block hash",
+                )
+            })?;
+            let execution = self.execution_receipt(deploy_sig_hex).await?;
+            status.state = match execution.for_block(block_hash)? {
+                Some(receipt) if receipt.outcome == "Completed" => "Finalized",
+                Some(_) => "Failed",
+                None => "Pending",
+            }
+            .into();
+        }
+        Ok(Some(status))
     }
 
     /// The error for an endpoint `feature` that answered 404. A node that
@@ -303,7 +352,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn offered_submission_keeps_bytes_and_requires_the_canonical_acknowledgment() {
+    async fn submission_keeps_signed_data_and_requires_the_canonical_acknowledgment() {
         use crate::deploy::{DeployOptions, UnsignedDeploy};
         use secp256k1::SecretKey;
         let deploy = UnsignedDeploy::new("Nil", &DeployOptions::default(), 0, "root")
@@ -312,6 +361,7 @@ mod tests {
             .unwrap();
         for (code, reply, accepted) in [
             (200, deploy.id(), true),
+            (200, format!("Success!\nDeployId is: {}", deploy.id()), true),
             (200, "00".repeat(32), false),
             (400, format!("Deploy already known: {}", deploy.id()), true),
             (
@@ -322,7 +372,7 @@ mod tests {
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let expected = deploy.to_bytes();
+            let expected = deploy.proto().clone();
             let server = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut header = Vec::new();
@@ -330,7 +380,7 @@ mod tests {
                     header.push(socket.read_u8().await.unwrap());
                 }
                 let header = String::from_utf8(header).unwrap();
-                assert!(header.starts_with("POST /node/api/deploy/offered HTTP/1.1\r\n"));
+                assert!(header.starts_with("POST /node/api/deploy HTTP/1.1\r\n"));
                 let length = header
                     .lines()
                     .find_map(|line| {
@@ -341,14 +391,8 @@ mod tests {
                     .unwrap();
                 let mut body = vec![0; length];
                 socket.read_exact(&mut body).await.unwrap();
-                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(body.as_object().unwrap().len(), 1);
-                assert_eq!(
-                    STANDARD
-                        .decode(body["deployDataProtoBase64"].as_str().unwrap())
-                        .unwrap(),
-                    expected
-                );
+                let body: DeployRequest = serde_json::from_slice(&body).unwrap();
+                assert_eq!(DeployData::to_proto(body.to_signed().unwrap()), expected);
                 let response = format!("HTTP/1.1 {code} X\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
                 socket.write_all(response.as_bytes()).await.unwrap();
             });

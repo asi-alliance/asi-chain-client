@@ -5,7 +5,9 @@
 The cost-accounting branch merges client `dev` at `b6dfad2aab022d97ec093c47da56da90cabfa8be`.
 Its five node dependencies use the previous handoff revision, `1b5a92f13ca7e23605150aa66fd795a36a7ae8f1`.
 This revision is a provisional test baseline. Final validation requires the next approved node revision.
-The resource policy in `src/asi-resource-policy.hex` selects ASI, atomic ASI units, eight decimals, and the `root` shard.
+The current protocol target is `ca-canary` at `1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea`.
+Fresh node configuration selects protocol 6, ASI, eight decimals, and the `root` shard.
+The earlier offered-envelope resource policy is no longer used.
 The integration workflow requires the `COST_ACCOUNTED_NODE_IMAGE` repository variable after final image validation.
 No new live acceptance result is claimed here.
 
@@ -35,7 +37,7 @@ a node. Client compilation builds shared dependency crates only.
 | Read-only API, query/events commands | `F1r3flyApi::new(Endpoint)` starts without a signing key; HTTP queries use `NodeHttp`. No dummy private key. |
 | REV-to-ASI and token names | Keep the actual current `rho:vault:system` / `rho:system:deployerId` ABI. Read native name, symbol and decimals from the selected node; do not restore old `revVault` / `asiVault` URIs or hardcode F1R3. |
 | Embedded contracts | Vault and PoS builders embed their Rholang in the library. They do not read `rho_examples/cli` at runtime. Old templates are superseded by these builders. |
-| Transfer amounts | Raw dust by default, exact integers through uint256. `--whole-tokens` uses node precision without floating-point rounding. Eight-decimal ASI remains supported. |
+| Transfer amounts | Raw dust by default. Native transfers require a positive amount through `i64::MAX`; generic amount conversion still preserves uint256 values. `--whole-tokens` uses node precision without floating-point rounding. Eight-decimal ASI remains supported. |
 | Transfer/status/output | Keep typed upstream lifecycle errors and positive contract-result checks. Inclusion, finalization and execution are distinct; a timeout is unknown outcome, not successful execution or permission to send a new transfer. |
 | Public address validator / crypto conflict | Preserve `commands::validate_vault_address` as a public wrapper around the library validator, including base58 checks. Keep the maintained crypto implementation. |
 | README and network guide | Use current upstream documentation with ASI authority, migration and exact-image notes. |

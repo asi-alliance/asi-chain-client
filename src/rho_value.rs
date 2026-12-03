@@ -434,11 +434,6 @@ fn from_unforgeable(name: &GUnforgeable) -> Result<RhoValue> {
             Unforgeable::DeployerId(deployer.public_key.clone())
         }
         UnfInstance::GSysAuthTokenBody(_) => Unforgeable::SysAuthToken,
-        UnfInstance::GAuthorityIdBody(authority) => Unforgeable::AuthorityId(authority.id.clone()),
-        UnfInstance::GPrincipalIdBody(principal) => Unforgeable::PrincipalId {
-            key_family: principal.key_family,
-            public_key: principal.public_key.clone(),
-        },
     }))
 }
 
@@ -624,19 +619,13 @@ mod tests {
     }
 
     #[test]
-    fn cost_names_match_grpc_and_http_without_losing_identity() {
-        use f1r3fly_models::rhoapi::{GAuthorityId, GPrincipalId};
-        for (wire, json, expected) in [
+    fn legacy_json_cost_names_keep_their_identity() {
+        for (json, expected) in [
             (
-                UnfInstance::GAuthorityIdBody(GAuthorityId { id: vec![0xab] }),
                 serde_json::json!({"ExprUnforg":{"data":{"UnforgAuthority":{"data":"ab"}}}}),
                 Unforgeable::AuthorityId(vec![0xab]),
             ),
             (
-                UnfInstance::GPrincipalIdBody(GPrincipalId {
-                    key_family: 1,
-                    public_key: vec![4, 0xab],
-                }),
                 serde_json::json!({"ExprUnforg":{"data":{"UnforgPrincipal":{"key_family":1,"public_key":"04ab"}}}}),
                 Unforgeable::PrincipalId {
                     key_family: 1,
@@ -644,16 +633,6 @@ mod tests {
                 },
             ),
         ] {
-            let par = Par {
-                unforgeables: vec![GUnforgeable {
-                    unf_instance: Some(wire),
-                }],
-                ..Default::default()
-            };
-            assert_eq!(
-                RhoValue::try_from(&par).unwrap(),
-                RhoValue::Unforgeable(expected.clone())
-            );
             assert_eq!(
                 RhoValue::from_node_json(&json).unwrap(),
                 RhoValue::Unforgeable(expected)

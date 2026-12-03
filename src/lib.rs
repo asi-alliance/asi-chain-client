@@ -40,5 +40,3 @@ pub use node_http::NodeHttp;
 pub use rho_value::{RhoValue, Unforgeable};
 pub use signing_key::SigningKey;
 pub use vault::TransferResult;
-
-mod owner_offer;

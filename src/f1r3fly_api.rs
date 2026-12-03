@@ -130,7 +130,7 @@ pub struct NodeStatus {
     pub peers: i32,
     pub nodes: i32,
     #[serde(rename = "minPhloPrice")]
-    pub min_phlo_price: i64,
+    pub min_phlo_price: f1r3fly_shared::rust::token_amount::TokenAmount,
     #[serde(rename = "nativeTokenName", default)]
     pub native_token_name: String,
     #[serde(rename = "nativeTokenSymbol", default)]
@@ -178,7 +178,7 @@ pub struct DeployDetail {
     #[serde(rename = "systemDeployError", default)]
     pub system_deploy_error: Option<String>,
     #[serde(rename = "phloPrice", default)]
-    pub phlo_price: Option<i64>,
+    pub phlo_price: Option<f1r3fly_shared::rust::token_amount::TokenAmount>,
     #[serde(rename = "phloLimit", default)]
     pub phlo_limit: Option<i64>,
     #[serde(rename = "sigAlgorithm", default)]
@@ -244,6 +244,73 @@ pub struct DeployFinalizationStatus {
 impl DeployFinalizationStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(self.state.as_str(), "Finalized" | "Failed" | "Expired")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployExecution {
+    pub deploy_id: String,
+    pub status: String,
+    pub block_hash: Option<String>,
+    pub receipt: Option<DeployExecutionReceipt>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployExecutionReceipt {
+    pub outcome: String,
+    pub comm_phlo: u64,
+    pub compute_phlo: u64,
+    pub event_count: usize,
+}
+
+impl DeployExecution {
+    pub fn for_block(
+        &self,
+        block_hash: &str,
+    ) -> crate::error::Result<Option<&DeployExecutionReceipt>> {
+        use crate::error::Error;
+        match self.status.as_str() {
+            "unknown" | "pending" | "ordered" => Ok(None),
+            "executed" => {
+                let receipt = self
+                    .receipt
+                    .as_ref()
+                    .ok_or_else(|| Error::decode("execution receipt", "missing receipt"))?;
+                let block = self
+                    .block_hash
+                    .as_deref()
+                    .ok_or_else(|| Error::decode("execution receipt", "missing block hash"))?;
+                match receipt.outcome.as_str() {
+                    "NotRun" | "Completed" | "UserFailure" | "Exhausted" | "Conflicted"
+                    | "Overdrawn" | "Voided" => {}
+                    other => {
+                        return Err(Error::decode(
+                            "execution receipt",
+                            format!("Unknown outcome: {other}"),
+                        ))
+                    }
+                }
+                Ok((block == block_hash).then_some(receipt))
+            }
+            "notRetained" => Err(Error::decode(
+                "execution receipt",
+                "receipt is no longer retained",
+            )),
+            other => Err(Error::decode(
+                "execution receipt",
+                format!("Receipt unavailable: {other}"),
+            )),
+        }
+    }
+}
+
+impl DeployExecutionReceipt {
+    pub fn cost(&self) -> crate::error::Result<u64> {
+        self.comm_phlo
+            .checked_add(self.compute_phlo)
+            .ok_or_else(|| crate::error::Error::decode("execution receipt", "cost exceeds u64"))
     }
 }
 

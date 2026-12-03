@@ -3,10 +3,26 @@
 Rust library and CLI for ASI Chain's Rust nodes, maintained as a fork of
 [F1R3FLY-io/rust-client](https://github.com/F1R3FLY-io/rust-client).
 
-This synchronization starts from upstream v0.2.9 and preserves ASI native-token
-behavior using the current system-vault ABI. Read the [ASI migration guide](docs/asi-migration.md)
+This synchronization starts from upstream v0.2.9 and adapts ASI native-token
+operations to protocol 6 on `ca-canary`. Read the [ASI migration guide](docs/asi-migration.md)
 before upgrading from 0.1.1: the library API and endpoint flags have changed.
 Consumer gitlinks must be updated separately after adapting their callers.
+
+The protocol pin is `1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea` from `ca-canary`.
+Native transfers and bonds use the node's wallet and bond capabilities and accept
+positive amounts through `i64::MAX`. Read prices retain exact uint256 values.
+Signed protobuf bytes remain available for offline storage and retries; their
+signature is the deploy ID. Confirmation requires a completed execution receipt
+for the canonical finalized block. The default bond/withdraw budget is 5,000,000 phlo.
+
+Local verification passed 126 default-feature tests, 95 tests without default
+features, and all-target Clippy with `cli,integration` enabled. Live hello-world
+submission reached completed execution and canonical finality on the pinned image.
+The complete integration suite and application acceptance remain unverified.
+
+Live qualification is incomplete. The pinned node's result reads and HTTP balance
+queries have documented failures. Only fixes merged into `ca-canary` can be used
+for the final image pin and acceptance run.
 
 ## Branches and testnet builds
 

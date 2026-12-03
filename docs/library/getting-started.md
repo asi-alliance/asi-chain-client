@@ -148,13 +148,13 @@ let stored = node_cli::SignedDeploy::from_bytes(&bytes)?;   // verified on load
 let result = manager.submit_and_wait(&stored).await?;
 ```
 
-The cost-accounting branch signs an owner-direct offer under the ASI genesis resource policy.
-The funding ceiling is the phlo limit multiplied by the phlo price, plus one atomic ASI.
-`UnsignedDeploy::digest(&public_key)?` binds the owner and the funding terms before external signing.
-`sign(&secret_key)?` can reject invalid funding limits.
+The canary branch signs the node's protobuf deploy body, including its exact price and phlo limit.
+The funding ceiling is the phlo limit multiplied by the phlo price.
+`UnsignedDeploy::digest(&public_key)?` returns the body hash for external signing.
+`sign(&secret_key)?` rejects invalid deploy amounts.
 `with_signature(public_key, der)` verifies and normalizes an external secp256k1 signature.
-`SignedDeploy::from_bytes` verifies the complete envelope and its canonical deploy ID.
-`NodeHttp::submit` sends the same stored bytes through `/api/deploy/offered`.
+`SignedDeploy::from_bytes` verifies the saved deploy. Its signature is its deploy ID.
+`NodeHttp::submit` sends the corresponding signed data through `/api/deploy`.
 Automatic timestamps remain unique within a process.
 
 ### Read-only query

@@ -111,13 +111,7 @@ impl Shard {
 
     fn image_digest(&self, image: &str) -> String {
         Command::new("docker")
-            .args([
-                "image",
-                "inspect",
-                "--format",
-                "{{index .RepoDigests 0}}",
-                image,
-            ])
+            .args(["image", "inspect", "--format", "{{.Id}}", image])
             .output()
             .ok()
             .filter(|out| out.status.success())
@@ -208,10 +202,7 @@ fn write_shard_files(dir: &Path, topology: &Path) -> Result<(), String> {
 
     let mut node_conf = std::fs::read_to_string(topology.join("node.conf"))
         .map_err(|e| format!("node.conf: {e}"))?;
-    node_conf.push_str(&format!(
-        "\ncasper.genesis-block-data.resource-policy = \"{}\"\n",
-        include_str!("../../../src/asi-resource-policy.hex").trim()
-    ));
+    node_conf.push_str("\ncasper.genesis-block-data.protocol-version = 6\n");
     for (node, key) in [
         ("boot", &*keys::BOOT),
         ("validator1", &*keys::VALIDATOR1),
