@@ -325,8 +325,8 @@ pub struct DeployResult {
     /// The deploy's execution as the deploy node recorded it: block, cost and
     /// whether it failed.
     pub detail: crate::error::Result<DeployDetail>,
-    /// Data on the deploy's `deployId` channel. `Ok` with no elements when the
-    /// deploy wrote nothing.
+    /// Data on the deploy's `deployId` channel at finalized state. An empty
+    /// result means no data became visible within the configured read wait.
     pub data: crate::error::Result<Vec<f1r3fly_models::rhoapi::Par>>,
 }
 

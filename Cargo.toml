@@ -29,10 +29,10 @@ required-features = ["cli"]
 num-bigint = "0.4"
 # Protocol types pinned to the source of the ASI integration node image.
 # Update all revisions, Cargo.lock and the integration image digest together.
-f1r3fly-models = { package = "models", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea" }
-f1r3fly-shared = { package = "shared", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea" }
-f1r3fly-crypto = { package = "crypto", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea" }
-f1r3fly-rholang = { package = "rholang", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea" }
+f1r3fly-models = { package = "models", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "9593b72777031d86d6d9a182da346dc136c5c389" }
+f1r3fly-shared = { package = "shared", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "9593b72777031d86d6d9a182da346dc136c5c389" }
+f1r3fly-crypto = { package = "crypto", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "9593b72777031d86d6d9a182da346dc136c5c389" }
+f1r3fly-rholang = { package = "rholang", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "9593b72777031d86d6d9a182da346dc136c5c389" }
 prost = "0.14"
 
 # gRPC

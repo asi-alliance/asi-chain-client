@@ -202,7 +202,7 @@ fn write_shard_files(dir: &Path, topology: &Path) -> Result<(), String> {
 
     let mut node_conf = std::fs::read_to_string(topology.join("node.conf"))
         .map_err(|e| format!("node.conf: {e}"))?;
-    node_conf.push_str("\ncasper.genesis-block-data.protocol-version = 6\n");
+    node_conf.push_str("\ncasper.genesis-block-data.protocol-version = 7\n");
     for (node, key) in [
         ("boot", &*keys::BOOT),
         ("validator1", &*keys::VALIDATOR1),

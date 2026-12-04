@@ -176,6 +176,11 @@ impl RhoValue {
                 .as_i64()
                 .map(i128::from)
                 .or_else(|| data().ok()?.as_u64().map(i128::from))
+                .or_else(|| {
+                    let text = data().ok()?.as_str()?;
+                    let value = text.parse::<i128>().ok()?;
+                    (value.to_string() == text).then_some(value)
+                })
                 .ok_or_else(|| Error::decode("value", format!("{range} expected, got {json}")))
         };
         let narrow = |range: &'static str| -> Error {
@@ -545,6 +550,45 @@ impl fmt::Display for Joined<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_integers_preserve_exact_values_and_type_bounds() {
+        for value in [i64::MIN, -1, 0, 9_007_199_254_740_993, i64::MAX] {
+            let quoted = serde_json::json!({"ExprInt": {"data": value.to_string()}});
+            let numeric = serde_json::json!({"ExprInt": {"data": value}});
+            assert_eq!(
+                RhoValue::from_node_json(&quoted).unwrap(),
+                RhoValue::Int(value)
+            );
+            assert_eq!(
+                RhoValue::from_node_json(&numeric).unwrap(),
+                RhoValue::Int(value)
+            );
+        }
+        let unsigned = serde_json::json!({"ExprUint64": {"data": u64::MAX.to_string()}});
+        assert_eq!(
+            RhoValue::from_node_json(&unsigned).unwrap(),
+            RhoValue::Uint64(u64::MAX)
+        );
+        for value in [
+            "",
+            " 1",
+            "+1",
+            "01",
+            "-0",
+            "1.0",
+            "1e3",
+            "9223372036854775808",
+            "-9223372036854775809",
+        ] {
+            let expr = serde_json::json!({"ExprInt": {"data": value}});
+            assert!(RhoValue::from_node_json(&expr).is_err(), "{value}");
+        }
+        for value in ["-1", "18446744073709551616"] {
+            let expr = serde_json::json!({"ExprUint64": {"data": value}});
+            assert!(RhoValue::from_node_json(&expr).is_err(), "{value}");
+        }
+    }
     use f1r3fly_models::rhoapi::{
         EList, EMap, EPlus, ETuple, GBigRational, GFixedPoint, GPrivate, KeyValuePair, Send,
     };

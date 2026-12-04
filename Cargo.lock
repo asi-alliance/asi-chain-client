@@ -762,7 +762,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "crypto"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea#1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=9593b72777031d86d6d9a182da346dc136c5c389#9593b72777031d86d6d9a182da346dc136c5c389"
 dependencies = [
  "async-trait",
  "base64",
@@ -2288,7 +2288,7 @@ dependencies = [
 [[package]]
 name = "models"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea#1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=9593b72777031d86d6d9a182da346dc136c5c389#9593b72777031d86d6d9a182da346dc136c5c389"
 dependencies = [
  "crypto",
  "hex",
@@ -3516,7 +3516,7 @@ dependencies = [
 [[package]]
 name = "rho-pure-eval"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea#1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=9593b72777031d86d6d9a182da346dc136c5c389#9593b72777031d86d6d9a182da346dc136c5c389"
 dependencies = [
  "imbl",
  "models",
@@ -3529,7 +3529,7 @@ dependencies = [
 [[package]]
 name = "rholang"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea#1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=9593b72777031d86d6d9a182da346dc136c5c389#9593b72777031d86d6d9a182da346dc136c5c389"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3632,7 +3632,7 @@ dependencies = [
 [[package]]
 name = "rspace_plus_plus"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea#1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=9593b72777031d86d6d9a182da346dc136c5c389#9593b72777031d86d6d9a182da346dc136c5c389"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4035,7 +4035,7 @@ dependencies = [
 [[package]]
 name = "shared"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea#1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=9593b72777031d86d6d9a182da346dc136c5c389#9593b72777031d86d6d9a182da346dc136c5c389"
 dependencies = [
  "axum",
  "bincode",

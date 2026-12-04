@@ -3,13 +3,14 @@
 ## Sources
 
 The cost-accounting branch merges client `dev` at `b6dfad2aab022d97ec093c47da56da90cabfa8be`.
-Its five node dependencies use the previous handoff revision, `1b5a92f13ca7e23605150aa66fd795a36a7ae8f1`.
-This revision is a provisional test baseline. Final validation requires the next approved node revision.
-The current protocol target is `ca-canary` at `1b72244ea1f3fcd92b2a4e7aa23eb23c445e3cea`.
-Fresh node configuration selects protocol 6, ASI, eight decimals, and the `root` shard.
+Its four node dependencies target `ca-canary` at
+`9593b72777031d86d6d9a182da346dc136c5c389`.
+The initial protocol-6 evidence at `1b72244` does not qualify this new pin.
+Fresh node configuration selects protocol 7, ASI, eight decimals, and the `root` shard.
 The earlier offered-envelope resource policy is no longer used.
 The integration workflow requires the `COST_ACCOUNTED_NODE_IMAGE` repository variable after final image validation.
-No new live acceptance result is claimed here.
+Live hello, transfer-result, and native-balance smoke checks pass at this pin.
+The complete integration suite and consumer acceptance remain pending.
 
 ### Previous classic-node integration
 

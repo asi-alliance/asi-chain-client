@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::endpoint::Endpoint;
 use crate::error::{Error, Result};
 use crate::f1r3fly_api::{
-    Balance, BlockRef, BlockSummary, DeployDetail, DeployExecution, DeployFinalizationStatus,
+    Balance, BlockSummary, DeployDetail, DeployExecution, DeployFinalizationStatus,
     ExploratoryValues,
 };
 use crate::utils::http::{http_error, is_deploy_not_found, json, send, EXPLORATORY_RETRY_BACKOFF};
@@ -247,8 +247,24 @@ impl NodeHttp {
     /// exploratory queries and answers the excess with 503 instead of queueing
     /// it, so an occupied slot is retried on [`EXPLORATORY_RETRY_BACKOFF`].
     pub async fn explore_deploy(&self, term: &str) -> Result<ExploratoryValues> {
-        let url = self.endpoint.join("/api/explore-deploy");
-        let body = serde_json::json!({ "term": term });
+        self.explore_deploy_at(term, None).await
+    }
+
+    async fn explore_deploy_at(
+        &self,
+        term: &str,
+        block_hash: Option<&str>,
+    ) -> Result<ExploratoryValues> {
+        let url = self.endpoint.join(if block_hash.is_some() {
+            "/api/explore-deploy-by-block-hash"
+        } else {
+            "/api/explore-deploy"
+        });
+        let mut body = serde_json::json!({ "term": term });
+        if let Some(block_hash) = block_hash {
+            block_hash_query(block_hash)?;
+            body["blockHash"] = block_hash.into();
+        }
         let mut backoff = EXPLORATORY_RETRY_BACKOFF.iter();
         loop {
             let response = send(self.client.post(&url).json(&body), &url).await?;
@@ -288,24 +304,26 @@ impl NodeHttp {
     }
 
     /// The native-token balance of `address`, at `block_hash` or else the last
-    /// finalized block, through `GET /api/balance/{address}`, which only a
-    /// read-only node serves. A vault the node cannot look up is an error.
+    /// finalized block, through the native wallet's exploratory query. A
+    /// wallet the node cannot look up is an error.
     pub async fn balance(&self, address: &str, block_hash: Option<&str>) -> Result<Balance> {
         crate::vault::validate_address(address)?;
-        let mut url = self.endpoint.join(&format!("/api/balance/{address}"));
-        if let Some(block_hash) = block_hash {
-            url.push_str(&block_hash_query(block_hash)?);
-        }
-        let response = send(self.client.get(&url), &url).await?;
-        if !response.status().is_success() {
-            return Err(http_error(response, &url).await);
-        }
-        let balance: BalanceResponse = json(response, &url, "balance").await?;
+        let term = format!(
+            r#"new return, wallet(`rho:rev:wallet`), balanceCh in {{
+ wallet!("balance", "{address}", *balanceCh) |
+ for (@result <- balanceCh) {{
+  match result {{
+   (true, balance) => return!(balance)
+   (false, reason) => return!(reason)
+  }}
+ }}
+}}"#
+        );
+        let result = self.explore_deploy_at(&term, block_hash).await?;
         Ok(Balance {
-            dust: crate::vault::parse_amount(&balance.balance)
-                .map_err(|e| Error::decode("balance", e))?,
-            address: balance.address,
-            block: balance.block,
+            dust: result.value()?.as_amount()?,
+            address: address.to_string(),
+            block: result.block,
         })
     }
 }
@@ -326,14 +344,6 @@ struct ListedBlock {
     block_info: BlockSummary,
 }
 
-#[derive(Deserialize)]
-struct BalanceResponse {
-    address: String,
-    balance: String,
-    #[serde(flatten)]
-    block: BlockRef,
-}
-
 #[derive(Serialize)]
 struct EstimateCostRequest<'a> {
     term: &'a str,
@@ -350,6 +360,63 @@ struct EstimateCostResponse {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn native_balance_preserves_the_selected_state_and_exact_amount() {
+        let wallet = "1111AtahZeefej4tvVR6ti9TJtv8yxLebT31SCEVDCKMNikBk5r3g";
+        for (block_hash, amount) in [(None, 9_007_199_254_740_993u64), (Some("abcd"), 999)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(socket.read_u8().await.unwrap());
+                }
+                let header = String::from_utf8(header).unwrap();
+                let path = if block_hash.is_some() {
+                    "/node/api/explore-deploy-by-block-hash"
+                } else {
+                    "/node/api/explore-deploy"
+                };
+                assert!(header.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
+                let length = header
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    body.get("blockHash").and_then(|value| value.as_str()),
+                    block_hash
+                );
+                let term = body["term"].as_str().unwrap();
+                assert!(term.contains("rho:rev:wallet"));
+                assert!(term.contains(wallet));
+                let reply = serde_json::json!({
+                    "expr": [{"ExprInt": {"data": amount.to_string()}}],
+                    "block": {"blockHash": block_hash.unwrap_or("cdef"), "blockNumber": 4},
+                    "cost": 1
+                })
+                .to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let node =
+                NodeHttp::new(Endpoint::parse(&format!("http://{address}/node")).unwrap()).unwrap();
+            let balance = node.balance(wallet, block_hash).await.unwrap();
+            server.await.unwrap();
+            assert_eq!(balance.dust, amount.into());
+            assert_eq!(balance.address, wallet);
+            assert_eq!(balance.block.hash, block_hash.unwrap_or("cdef"));
+            assert_eq!(balance.block.number, 4);
+        }
+    }
 
     #[tokio::test]
     async fn submission_keeps_signed_data_and_requires_the_canonical_acknowledgment() {
