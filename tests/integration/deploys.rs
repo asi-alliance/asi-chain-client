@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use libtest_mimic::Trial;
 use node_cli::connection_manager::{ConnectionConfig, F1r3flyConnectionManager};
-use node_cli::{vault, DeployOptions, Endpoint, F1r3flyApi};
+use node_cli::{DeployOptions, Endpoint, F1r3flyApi};
 
 use crate::common::chain;
 use crate::common::cli::Cli;
@@ -102,19 +102,11 @@ fn a_deploy_writing_nothing_returns_no_data() {
     );
 }
 
-/// A vault transfer at the 50k default phlo limit runs out of phlo. The node
-/// writes its `Failed` verdict only past the contestability bound, so the
-/// command must name the execution failure rather than time out silently.
 fn an_errored_deploy_reports_its_execution_failure() {
-    let term = vault::build_transfer_rholang(
-        &keys::OVERDRAFT.address,
-        &keys::TRANSFER_RECIPIENT.address,
-        &1u32.into(),
-    )
-    .unwrap();
+    let term = "new result in { result!(1 / 0) }";
     let error = rt()
-        .block_on(manager(&keys::OVERDRAFT, 90).deploy_and_wait(&term, &DeployOptions::default()))
-        .expect_err("a 50k-phlo vault transfer should not succeed");
+        .block_on(manager(&keys::OVERDRAFT, 90).deploy_and_wait(term, &DeployOptions::default()))
+        .expect_err("division by zero should fail during execution");
 
     assert!(
         matches!(
