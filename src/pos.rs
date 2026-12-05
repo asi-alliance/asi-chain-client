@@ -131,17 +131,61 @@ pub fn parse_pos_snapshot(response: &ExploratoryValues) -> Result<PosSnapshot> {
         pending_withdrawals: map(pending, "pendingWithdrawers", |end| {
             integer(end, "quarantine end")
         })?,
-        withdrawals: map(withdrawers, "withdrawers", |pair| match pair.elements() {
-            Some([stake, end]) if matches!(pair, RhoValue::Tuple(_)) => Ok(Withdrawal {
-                stake: stake.as_amount()?,
-                quarantine_end: integer(end, "quarantine end")?,
-            }),
-            _ => Err(malformed(format!(
-                "withdrawal {pair} is not a (stake, quarantineEnd) pair"
-            ))),
-        })?,
+        withdrawals: withdrawal_map(withdrawers)?,
         quarantine_length: integer(quarantine, "quarantineLength")?,
     })
+}
+
+fn withdrawal_map(value: &RhoValue) -> Result<BTreeMap<String, Withdrawal>> {
+    let mut withdrawals: BTreeMap<String, Withdrawal> = BTreeMap::new();
+    for (key, entry) in value
+        .entries()
+        .ok_or_else(|| malformed("withdrawers is not a map"))?
+    {
+        let releases = if entry.entries().is_some() {
+            let quarantine_end = match key {
+                RhoValue::String(text) => text.parse::<i64>().ok(),
+                value => value.as_i64(),
+            }
+            .ok_or_else(|| malformed("withdrawal release height is not an integer"))?;
+            map(entry, "withdrawal release", |stake| stake.as_amount())?
+                .into_iter()
+                .map(|(key, stake)| {
+                    (
+                        key,
+                        Withdrawal {
+                            stake,
+                            quarantine_end,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            match entry.elements() {
+                Some([stake, end]) if matches!(entry, RhoValue::Tuple(_)) => vec![(
+                    public_key(key)?,
+                    Withdrawal {
+                        stake: stake.as_amount()?,
+                        quarantine_end: integer(end, "quarantine end")?,
+                    },
+                )],
+                _ => {
+                    return Err(malformed(format!(
+                        "withdrawal {entry} is not a (stake, quarantineEnd) pair"
+                    )))
+                }
+            }
+        };
+        for (key, release) in releases {
+            let existing = withdrawals.entry(key).or_insert(Withdrawal {
+                stake: BigUint::default(),
+                quarantine_end: release.quarantine_end,
+            });
+            existing.stake += release.stake;
+            existing.quarantine_end = existing.quarantine_end.max(release.quarantine_end);
+        }
+    }
+    Ok(withdrawals)
 }
 
 fn integer(value: &RhoValue, name: &str) -> Result<i64> {
@@ -295,6 +339,35 @@ mod tests {
         assert!(build_bond_rholang(&BigUint::from(i64::MAX as u64)).is_ok());
         assert!(build_bond_rholang(&BigUint::from(0u8)).is_err());
         assert!(build_bond_rholang(&(BigUint::from(1u8) << 256usize)).is_err());
+    }
+
+    #[test]
+    fn parses_canary_release_buckets_without_losing_repeated_withdrawals() {
+        let large = (BigUint::from(1u8) << 200usize) + BigUint::from(1u8);
+        let releases = json!({"ExprMap": {"data": {
+            "138": {"ExprMap": {"data": {V1: {"ExprBigInt": {"data": large.to_string()}}}}},
+            "150": bonds(&[(V1, 100), (V4, 200)])
+        }}});
+        let snapshot = snapshot(response(empty_map(), active(&[]), empty_map(), releases)).unwrap();
+        assert_eq!(
+            snapshot.withdrawal(V1),
+            Some(Withdrawal {
+                stake: large + BigUint::from(100u8),
+                quarantine_end: 150
+            })
+        );
+        assert_eq!(
+            snapshot.withdrawal(V4),
+            Some(Withdrawal {
+                stake: BigUint::from(200u16),
+                quarantine_end: 150
+            })
+        );
+        let invalid = RhoValue::Map(vec![(
+            RhoValue::String("bad-height".into()),
+            RhoValue::Map(vec![]),
+        )]);
+        assert!(withdrawal_map(&invalid).is_err());
     }
 
     #[test]
