@@ -57,7 +57,9 @@ pub fn trials() -> Vec<Trial> {
             Ok(())
         }),
         Trial::test("surface::blocks_can_be_fetched_by_height", || {
-            let end = Node::Validator1.finalized_height().expect("finalized height");
+            let end = Node::Validator1
+                .finalized_height()
+                .expect("finalized height");
             Cli::new("get-blocks-by-height")
                 .args(["--start-block-number", &end.saturating_sub(2).to_string()])
                 .args(["--end-block-number", &end.to_string()])
