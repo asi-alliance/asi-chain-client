@@ -50,6 +50,7 @@ services:
       - "2"
       - --ceremony-master-mode
       - --heartbeat-disabled
+      - --disable-block-store-gc
     ports:
       - "127.0.0.1:40400:40400"
       - "127.0.0.1:40401:40401"
