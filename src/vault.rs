@@ -54,35 +54,15 @@ pub fn build_transfer_rholang(
     to_address: &str,
     amount_dust: &BigUint,
 ) -> Result<String> {
-    let amount_literal = amount_literal(amount_dust)?;
+    let amount_literal = native_amount(amount_dust)?;
     Ok(format!(
-        r#"new
- deployId(`rho:rchain:deployId`),
- deployerId(`rho:system:deployerId`),
- rl(`rho:registry:lookup`),
- systemVaultCh,
- vaultCh,
- toVaultCh,
- systemVaultKeyCh,
- resultCh
-in {{
- rl!(`rho:vault:system`, *systemVaultCh) |
- for (@(_, SystemVault) <- systemVaultCh) {{
- @SystemVault!("findOrCreate", "{from_address}", *vaultCh) |
- @SystemVault!("findOrCreate", "{to_address}", *toVaultCh) |
- @SystemVault!("deployerAuthKey", *deployerId, *systemVaultKeyCh) |
- for (@(true, vault) <- vaultCh; key <- systemVaultKeyCh; @(true, toVault) <- toVaultCh) {{
- @vault!("transfer", "{to_address}", {amount_literal}, *key, *resultCh)
- }} |
- for (@(false, errorMsg) <- vaultCh) {{
- resultCh!(("error", "Sender vault error", errorMsg))
- }} |
- for (@(false, errorMsg) <- toVaultCh) {{
- resultCh!(("error", "Recipient vault error", errorMsg))
- }}
- }} |
- for (@result <- resultCh) {{
- deployId!(result)
+        r#"new wallet(`rho:rev:wallet`), deployId(`rho:system:deployId`),
+ deployerId(`rho:system:deployerId`), addressOps(`rho:vault:address`), fromCh in {{
+ addressOps!("fromDeployerId", *deployerId, *fromCh) |
+ for (@sender <- fromCh) {{
+ if (sender == "{from_address}") {{
+ wallet!("transfer", (*deployerId, "{to_address}", {amount_literal}), *deployId)
+ }} else {{ deployId!((false, "Sender does not match deployer")) }}
  }}
 }}"#
     ))
@@ -107,14 +87,12 @@ pub fn check_transfer_result(result: crate::f1r3fly_api::DeployResult) -> Result
 /// The transfer contract forwards the vault's result tuple to the deployId
 /// channel: `(true, Nil)` on success, `(false, reason)` when the vault
 /// rejects the transfer (e.g. insufficient balance), and
-/// `("error", context, reason)` when a vault lookup fails. No result at all
-/// means the contract's joins never fired, which is also a failure — a
-/// transfer must never be reported successful without positive evidence.
+/// `("error", context, reason)` when a vault lookup fails.
 pub fn parse_transfer_result(data: &[f1r3fly_models::rhoapi::Par]) -> Result<()> {
     let par = data.first().ok_or_else(|| {
         Error::decode(
             "transfer result",
-            "nothing on the deployId channel; the transfer contract did not complete",
+            "nothing on the deployId channel; transfer success cannot be verified",
         )
     })?;
     let result = RhoValue::try_from(par)?;
@@ -169,6 +147,15 @@ pub fn validate_amount(value: &BigUint) -> Result<()> {
         return Err(Error::invalid("amount", "exceeds uint256"));
     }
     Ok(())
+}
+
+pub(crate) fn native_amount(value: &BigUint) -> Result<i64> {
+    let value =
+        i64::try_from(value).map_err(|_| Error::invalid("native amount", "exceeds i64::MAX"))?;
+    if value <= 0 {
+        return Err(Error::invalid("native amount", "must be positive"));
+    }
+    Ok(value)
 }
 
 pub fn amount_literal(value: &BigUint) -> Result<String> {
@@ -363,9 +350,11 @@ mod bigint_tests {
             amount_literal(&first_bigint).unwrap(),
             "9223372036854775808n"
         );
-        let term = build_transfer_rholang("from", "to", &first_bigint).unwrap();
-        assert!(term.contains("9223372036854775808n"));
-        assert!(term.contains("deployId!(result)"));
+        assert!(build_transfer_rholang("from", "to", &first_bigint).is_err());
+        let term = build_transfer_rholang("from", "to", &last_int).unwrap();
+        assert!(term.contains("9223372036854775807"));
+        assert!(term.contains("rho:rev:wallet"));
+        assert!(build_transfer_rholang("from", "to", &BigUint::from(0u8)).is_err());
         assert!(build_transfer_rholang("from", "to", &(BigUint::from(1u8) << 256usize)).is_err());
     }
 

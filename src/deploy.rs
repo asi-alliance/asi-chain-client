@@ -1,19 +1,19 @@
 //! Building and signing deploys, separately from sending them.
 //!
-//! A deploy's ID is its signature, so a [`SignedDeploy`] knows its ID before
-//! any node has seen it: a caller can record the deploy, send it, and after a
-//! crash or a timeout send the same bytes again without deploying twice.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use blake2::{Blake2b, Digest};
+use f1r3fly_crypto::rust::public_key::PublicKey as NodePublicKey;
+use f1r3fly_crypto::rust::signatures::secp256k1::Secp256k1 as NodeSecp256k1;
+use f1r3fly_crypto::rust::signatures::signed::{Signed, ToMessage};
 use f1r3fly_models::casper::DeployDataProto;
+use f1r3fly_models::rust::casper::protocol::casper_message::DeployData;
 use f1r3fly_models::ByteString;
+use f1r3fly_shared::rust::token_amount::TokenAmount;
 use prost::Message as _;
 use secp256k1::ecdsa::Signature;
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
-use typenum::U32;
 
 use crate::error::{Error, Result};
 
@@ -25,7 +25,6 @@ pub const DEFAULT_PHLO_PRICE: i64 = 1;
 pub const DEFAULT_SHARD_ID: &str = "root";
 
 const SIG_ALGORITHM: &str = "secp256k1";
-const LANGUAGE: &str = "rholang";
 
 /// What a deploy commits to, beyond its term. All of it is signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +76,12 @@ impl UnsignedDeploy {
         if options.phlo_price < 1 {
             return Err(Error::invalid("phlo price", options.phlo_price));
         }
+        if valid_after_block_number < 0 {
+            return Err(Error::invalid(
+                "valid-after block number",
+                valid_after_block_number,
+            ));
+        }
         if let Some(expiration) = options.expiration.filter(|e| *e <= 0) {
             return Err(Error::invalid("expiration", expiration));
         }
@@ -84,37 +89,37 @@ impl UnsignedDeploy {
             data: DeployDataProto {
                 term: term.into(),
                 timestamp: options.timestamp.unwrap_or_else(next_timestamp),
-                phlo_price: options.phlo_price,
+                phlo_price: TokenAmount::from(options.phlo_price as u64)
+                    .to_wire()
+                    .to_vec()
+                    .into(),
                 phlo_limit,
                 valid_after_block_number,
                 shard_id: shard_id.into(),
-                language: String::new(),
                 sig: ByteString::new(),
                 deployer: ByteString::new(),
                 sig_algorithm: String::new(),
                 expiration_timestamp: options.expiration.unwrap_or(0),
                 parameters: Vec::new(),
+                ..Default::default()
             },
         })
     }
 
-    /// The 32 bytes a signer signs: Blake2b-256 of the deploy's fields, with
-    /// the signature, deployer and language left empty.
-    pub fn digest(&self) -> [u8; 32] {
-        digest(&self.data)
+    pub fn digest(&self, public_key: &PublicKey) -> Result<[u8; 32]> {
+        let payload = self.payload(public_key)?;
+        Signed::<DeployData>::signature_hash(SIG_ALGORITHM, payload.to_message().encode_to_vec())
+            .try_into()
+            .map_err(|_| Error::invalid("deploy digest", "expected 32 bytes"))
     }
 
-    pub fn sign(self, key: &SecretKey) -> SignedDeploy {
+    pub fn sign(self, key: &SecretKey) -> Result<SignedDeploy> {
         let secp = Secp256k1::signing_only();
-        let signature = secp.sign_ecdsa(Message::from_digest(self.digest()), key);
-        self.into_signed(&key.public_key(&secp), &signature)
+        let public_key = key.public_key(&secp);
+        let signature = secp.sign_ecdsa(Message::from_digest(self.digest(&public_key)?), key);
+        self.into_signed(&public_key, &signature)
     }
 
-    /// Attach a signature made elsewhere, such as by a hardware key. The
-    /// signature is DER-encoded secp256k1 ECDSA over [`digest`](Self::digest)
-    /// and is verified before it is accepted. An upper-half S value is
-    /// replaced by its lower-half equivalent, the only form nodes accept, so
-    /// the deploy's ID is the normalized signature.
     pub fn with_signature(
         self,
         public_key: &PublicKey,
@@ -123,16 +128,32 @@ impl UnsignedDeploy {
         let mut signature = Signature::from_der(der_signature)
             .map_err(|e| Error::invalid("deploy signature", e))?;
         signature.normalize_s();
-        verify(&self.digest(), public_key, &signature)?;
-        Ok(self.into_signed(public_key, &signature))
+        verify(&self.digest(public_key)?, public_key, &signature)?;
+        self.into_signed(public_key, &signature)
     }
 
-    fn into_signed(mut self, public_key: &PublicKey, signature: &Signature) -> SignedDeploy {
-        self.data.sig = ByteString::from(signature.serialize_der().to_vec());
-        self.data.deployer = ByteString::from(public_key.serialize_uncompressed().to_vec());
-        self.data.sig_algorithm = SIG_ALGORITHM.into();
-        self.data.language = LANGUAGE.into();
-        SignedDeploy { data: self.data }
+    fn payload(&self, public_key: &PublicKey) -> Result<DeployData> {
+        let mut proto = self.data.clone();
+        proto.deployer = public_key.serialize_uncompressed().to_vec().into();
+        proto.sig_algorithm = SIG_ALGORITHM.into();
+        let data = DeployData::from_proto_unverified(proto)
+            .map_err(|e| Error::invalid("deploy body", e))?
+            .data;
+        data.validate_amounts()
+            .map_err(|e| Error::invalid("deploy amount", e))?;
+        Ok(data)
+    }
+
+    fn into_signed(self, public_key: &PublicKey, signature: &Signature) -> Result<SignedDeploy> {
+        let signed = Signed::from_signed_data(
+            self.payload(public_key)?,
+            NodePublicKey::from_bytes(&public_key.serialize_uncompressed()),
+            signature.serialize_der().to_vec().into(),
+            Box::new(NodeSecp256k1),
+        )
+        .ok_or_else(|| Error::invalid("deploy signature", "signature verification failed"))?;
+        let data = DeployData::to_proto(signed);
+        Ok(SignedDeploy { data })
     }
 }
 
@@ -143,7 +164,6 @@ pub struct SignedDeploy {
 }
 
 impl SignedDeploy {
-    /// The deploy's ID: its signature, hex-encoded.
     pub fn id(&self) -> String {
         hex::encode(&self.data.sig)
     }
@@ -153,49 +173,21 @@ impl SignedDeploy {
         self.data.encode_to_vec()
     }
 
-    /// A deploy stored with [`to_bytes`](Self::to_bytes). Its signature is
-    /// verified, so corrupted or tampered bytes are rejected here rather than
-    /// by the node. An upper-half S signature is rejected, not normalized:
-    /// normalizing would change the ID the deploy was stored under.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let data =
             DeployDataProto::decode(bytes).map_err(|e| Error::invalid("stored deploy", e))?;
-        if data.sig_algorithm != SIG_ALGORITHM {
-            return Err(Error::invalid(
-                "stored deploy",
-                format!("signature algorithm {:?}", data.sig_algorithm),
-            ));
-        }
-        let public_key = PublicKey::from_slice(&data.deployer)
+        let signed =
+            DeployData::from_proto(data.clone()).map_err(|e| Error::invalid("stored deploy", e))?;
+        signed
+            .data
+            .validate_amounts()
             .map_err(|e| Error::invalid("stored deploy", e))?;
-        let signature =
-            Signature::from_der(&data.sig).map_err(|e| Error::invalid("stored deploy", e))?;
-        let mut normalized = signature;
-        normalized.normalize_s();
-        if normalized != signature {
-            return Err(Error::invalid(
-                "stored deploy",
-                "signature has an upper-half S value, which nodes reject",
-            ));
-        }
-        verify(&digest(&data), &public_key, &signature)?;
         Ok(SignedDeploy { data })
     }
 
     pub(crate) fn proto(&self) -> &DeployDataProto {
         &self.data
     }
-}
-
-fn digest(data: &DeployDataProto) -> [u8; 32] {
-    let projection = DeployDataProto {
-        language: String::new(),
-        sig: ByteString::new(),
-        deployer: ByteString::new(),
-        sig_algorithm: String::new(),
-        ..data.clone()
-    };
-    Blake2b::<U32>::digest(projection.encode_to_vec()).into()
 }
 
 fn verify(digest: &[u8; 32], public_key: &PublicKey, signature: &Signature) -> Result<()> {
@@ -242,52 +234,71 @@ mod tests {
     #[test]
     fn a_signed_deploy_verifies_against_its_digest() {
         let deploy = unsigned(Some(1_000));
-        let digest = deploy.digest();
-        let signed = deploy.sign(&key());
+        let digest = deploy.digest(&key().public_key(&Secp256k1::new())).unwrap();
+        let signed = deploy.sign(&key()).unwrap();
         let secp = Secp256k1::new();
         let signature = Signature::from_der(&signed.proto().sig).unwrap();
         assert!(verify(&digest, &key().public_key(&secp), &signature).is_ok());
         assert_eq!(signed.id(), hex::encode(&signed.proto().sig));
-        assert_eq!(signed.proto().language, LANGUAGE);
+        assert!(signed.proto().language.is_empty());
         assert_eq!(signed.proto().shard_id, DEFAULT_SHARD_ID);
     }
 
     #[test]
-    fn signing_is_unchanged_from_the_scheme_the_node_verifies() {
-        let signed = unsigned(Some(1_000)).sign(&key());
-        let expected = DeployDataProto {
-            term: "new x in { x!(1) }".into(),
-            timestamp: 1_000,
-            phlo_price: 1,
-            phlo_limit: 50_000,
-            valid_after_block_number: 7,
-            shard_id: "root".into(),
-            language: String::new(),
-            sig: ByteString::new(),
-            deployer: ByteString::new(),
-            sig_algorithm: String::new(),
-            expiration_timestamp: 0,
-            parameters: Vec::new(),
-        };
-        let digest: [u8; 32] = Blake2b::<U32>::digest(expected.encode_to_vec()).into();
-        let signature = Signature::from_der(&signed.proto().sig).unwrap();
-        let secp = Secp256k1::new();
-        assert!(verify(&digest, &key().public_key(&secp), &signature).is_ok());
+    fn signing_matches_the_node_signed_deploy() {
+        use f1r3fly_crypto::rust::private_key::PrivateKey;
+        for (limit, price, expiration) in [(50_000, 1, None), (900_000, 2, Some(9_000))] {
+            let options = DeployOptions {
+                phlo_limit: limit,
+                phlo_price: price,
+                expiration,
+                timestamp: Some(1_000),
+            };
+            let unsigned = UnsignedDeploy::new("Nil", &options, 7, DEFAULT_SHARD_ID).unwrap();
+            let body = DeployData {
+                term: "Nil".into(),
+                time_stamp: 1_000,
+                valid_after_block_number: 7,
+                shard_id: DEFAULT_SHARD_ID.into(),
+                expiration_timestamp: expiration,
+                parameters: Vec::new(),
+                phlo_limit: limit as i64,
+                phlo_price: TokenAmount::from(price as u64),
+                required_cosigners: Vec::new(),
+                cosignatures: Vec::new(),
+            };
+            let expected = Signed::create(
+                body,
+                Box::new(NodeSecp256k1),
+                PrivateKey::from_bytes(&key().secret_bytes()),
+            )
+            .unwrap();
+            assert_eq!(
+                unsigned.sign(&key()).unwrap().proto(),
+                &DeployData::to_proto(expected)
+            );
+        }
     }
 
     #[test]
     fn an_external_signature_is_accepted_only_when_it_verifies() {
         let secp = Secp256k1::new();
         let deploy = unsigned(Some(1_000));
-        let good = secp.sign_ecdsa(Message::from_digest(deploy.digest()), &key());
+        let good = secp.sign_ecdsa(
+            Message::from_digest(deploy.digest(&key().public_key(&Secp256k1::new())).unwrap()),
+            &key(),
+        );
         let signed = deploy
             .clone()
             .with_signature(&key().public_key(&secp), &good.serialize_der())
             .unwrap();
-        assert_eq!(signed, deploy.clone().sign(&key()));
+        assert_eq!(signed, deploy.clone().sign(&key()).unwrap());
 
         let other = SecretKey::from_byte_array([0x43; 32]).unwrap();
-        let wrong = secp.sign_ecdsa(Message::from_digest(deploy.digest()), &other);
+        let wrong = secp.sign_ecdsa(
+            Message::from_digest(deploy.digest(&key().public_key(&Secp256k1::new())).unwrap()),
+            &other,
+        );
         assert!(matches!(
             deploy.with_signature(&key().public_key(&secp), &wrong.serialize_der()),
             Err(Error::InvalidInput {
@@ -316,7 +327,10 @@ mod tests {
     fn an_external_high_s_signature_is_accepted_in_low_s_form() {
         let secp = Secp256k1::new();
         let deploy = unsigned(Some(1_000));
-        let low = secp.sign_ecdsa(Message::from_digest(deploy.digest()), &key());
+        let low = secp.sign_ecdsa(
+            Message::from_digest(deploy.digest(&key().public_key(&Secp256k1::new())).unwrap()),
+            &key(),
+        );
         let high = high_s(&low);
         assert_ne!(high, low);
 
@@ -328,18 +342,24 @@ mod tests {
 
     #[test]
     fn a_stored_high_s_deploy_is_rejected_rather_than_given_a_new_id() {
-        let signed = unsigned(Some(1_000)).sign(&key());
+        let signed = unsigned(Some(1_000)).sign(&key()).unwrap();
         let low = Signature::from_der(&signed.proto().sig).unwrap();
         let mut stored = signed.proto().clone();
         stored.sig = ByteString::from(high_s(&low).serialize_der().to_vec());
 
         let error = SignedDeploy::from_bytes(&stored.encode_to_vec()).unwrap_err();
-        assert!(error.to_string().contains("upper-half S"), "{error}");
+        assert!(matches!(
+            error,
+            Error::InvalidInput {
+                what: "stored deploy",
+                ..
+            }
+        ));
     }
 
     #[test]
     fn a_stored_deploy_round_trips_and_tampering_is_rejected() {
-        let signed = unsigned(Some(1_000)).sign(&key());
+        let signed = unsigned(Some(1_000)).sign(&key()).unwrap();
         assert_eq!(
             SignedDeploy::from_bytes(&signed.to_bytes()).unwrap(),
             signed
@@ -358,7 +378,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         (0..50)
-                            .map(|_| unsigned(None).sign(&key()).id())
+                            .map(|_| unsigned(None).sign(&key()).unwrap().id())
                             .collect::<Vec<_>>()
                     })
                 })
@@ -372,11 +392,38 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_is_signed_and_the_signature_binds_the_deployer() {
+        let first = key().public_key(&Secp256k1::new());
+        let other = SecretKey::from_byte_array([0x43; 32])
+            .unwrap()
+            .public_key(&Secp256k1::new());
+        let deploy = unsigned(Some(1_000));
+        assert_eq!(
+            deploy.digest(&first).unwrap(),
+            deploy.digest(&other).unwrap()
+        );
+        let mut changed = deploy.clone();
+        changed.data.phlo_price = TokenAmount::from(2u64).to_wire().to_vec().into();
+        assert_ne!(
+            deploy.digest(&first).unwrap(),
+            changed.digest(&first).unwrap()
+        );
+        let signed = deploy.sign(&key()).unwrap();
+        let mut tampered = signed.proto().clone();
+        tampered.deployer = other.serialize_uncompressed().to_vec().into();
+        assert!(SignedDeploy::from_bytes(&tampered.encode_to_vec()).is_err());
+    }
+
+    #[test]
     fn an_explicit_timestamp_is_signed_exactly() {
         assert_eq!(unsigned(Some(1_234)).data.timestamp, 1_234);
         assert_eq!(
-            unsigned(Some(1_234)).digest(),
-            unsigned(Some(1_234)).digest()
+            unsigned(Some(1_234))
+                .digest(&key().public_key(&Secp256k1::new()))
+                .unwrap(),
+            unsigned(Some(1_234))
+                .digest(&key().public_key(&Secp256k1::new()))
+                .unwrap()
         );
     }
 

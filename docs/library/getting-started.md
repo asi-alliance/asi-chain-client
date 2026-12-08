@@ -141,20 +141,21 @@ as usual, one in neither is reported refused. The low-level
 ```rust
 let api = manager.api();
 let unsigned = api.prepare("new x in { x!(1) }", &DeployOptions::default()).await?;
-let signed = unsigned.sign(&secret_key);            // or with_signature(..) from a hardware key
+let signed = unsigned.sign(&secret_key)?;            // or with_signature(..) from a hardware key
 store(signed.id(), signed.to_bytes());              // the ID is final from here on
 
 let stored = node_cli::SignedDeploy::from_bytes(&bytes)?;   // verified on load
 let result = manager.submit_and_wait(&stored).await?;
 ```
 
-`UnsignedDeploy::digest()` is what an external signer signs (DER secp256k1
-ECDSA); `with_signature(public_key, der)` verifies the signature before
-accepting it, and replaces an upper-half S value, which signers such as cloud
-KMS can produce and nodes reject, with its lower-half equivalent.
-`SignedDeploy::from_bytes` rejects an upper-half S signature instead, since
-normalizing it would change the ID it was stored under. Automatic timestamps never repeat within a process, so two
-identical deploys sent at once get different IDs.
+The canary branch signs the node's protobuf deploy body, including its exact price and phlo limit.
+The funding ceiling is the phlo limit multiplied by the phlo price.
+`UnsignedDeploy::digest(&public_key)?` returns the body hash for external signing.
+`sign(&secret_key)?` rejects invalid deploy amounts.
+`with_signature(public_key, der)` verifies and normalizes an external secp256k1 signature.
+`SignedDeploy::from_bytes` verifies the saved deploy. Its signature is its deploy ID.
+`NodeHttp::submit` sends the corresponding signed data through `/api/deploy`.
+Automatic timestamps remain unique within a process.
 
 ### Read-only query
 

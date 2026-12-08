@@ -23,7 +23,7 @@ concurrency:
 env:
   # ASI acceptance target: source 5dafbc37, already published, linux/amd64.
   # Keep it aligned with Cargo.toml and the integration harness default.
-  FIREFLY_NODE_IMAGE: public.ecr.aws/l2u2v4a8/asi-chain/node-rust@sha256:e6e82cdc5c9bc794367e15314d9c22256a8ebc0b2457d9492d633b2453c4c1df
+  FIREFLY_NODE_IMAGE: ${{ vars.COST_ACCOUNTED_NODE_IMAGE }}
 
 jobs:
   # Format and lint checks: fast, runs in parallel with build_base.

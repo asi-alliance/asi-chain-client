@@ -75,7 +75,7 @@ impl F1r3flyApi {
             .signing_key
             .as_ref()
             .ok_or_else(|| Error::invalid("signing key", "this client was built without one"))?;
-        let deploy = self.prepare(term, options).await?.sign(key);
+        let deploy = self.prepare(term, options).await?.sign(key)?;
         self.submit(&deploy).await
     }
 
@@ -128,7 +128,7 @@ impl F1r3flyApi {
         } else if cleaned.starts_with("Success!") {
             for line in cleaned.lines() {
                 let trimmed = line.trim();
-                if trimmed.len() > 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
                     return Ok(trimmed.to_string());
                 }
             }

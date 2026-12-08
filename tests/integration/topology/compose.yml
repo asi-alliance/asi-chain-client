@@ -20,7 +20,7 @@
 name: rust-client-it
 
 x-node: &node
-  image: ${FIREFLY_NODE_IMAGE:-public.ecr.aws/l2u2v4a8/asi-chain/node-rust@sha256:e6e82cdc5c9bc794367e15314d9c22256a8ebc0b2457d9492d633b2453c4c1df}
+  image: ${FIREFLY_NODE_IMAGE:?Set the matching cost-accounted node image}
   user: root
   networks: [shard]
   environment:
@@ -50,6 +50,7 @@ services:
       - "2"
       - --ceremony-master-mode
       - --heartbeat-disabled
+      - --disable-block-store-gc
     ports:
       - "127.0.0.1:40400:40400"
       - "127.0.0.1:40401:40401"

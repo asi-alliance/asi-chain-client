@@ -2,6 +2,18 @@
 
 ## Sources
 
+The cost-accounting branch merges client `dev` at `b6dfad2aab022d97ec093c47da56da90cabfa8be`.
+Its four node dependencies target `ca-canary` at
+`9593b72777031d86d6d9a182da346dc136c5c389`.
+The initial protocol-6 evidence at `1b72244` does not qualify this new pin.
+Fresh node configuration selects protocol 7, ASI, eight decimals, and the `root` shard.
+The earlier offered-envelope resource policy is no longer used.
+The integration workflow requires the `COST_ACCOUNTED_NODE_IMAGE` repository variable after final image validation.
+Live hello, transfer-result, and native-balance smoke checks pass at this pin.
+The complete integration suite and consumer acceptance remain pending.
+
+### Previous classic-node integration
+
 The synchronization combines ASI `asi-main` at
 `4166a32f562c4e2a85ba10ec2d7cf16451834596` and upstream v0.2.9 at
 `4bb001690b2893e0cd465f71feac3ed9e3a1b81d`.
@@ -26,7 +38,7 @@ a node. Client compilation builds shared dependency crates only.
 | Read-only API, query/events commands | `F1r3flyApi::new(Endpoint)` starts without a signing key; HTTP queries use `NodeHttp`. No dummy private key. |
 | REV-to-ASI and token names | Keep the actual current `rho:vault:system` / `rho:system:deployerId` ABI. Read native name, symbol and decimals from the selected node; do not restore old `revVault` / `asiVault` URIs or hardcode F1R3. |
 | Embedded contracts | Vault and PoS builders embed their Rholang in the library. They do not read `rho_examples/cli` at runtime. Old templates are superseded by these builders. |
-| Transfer amounts | Raw dust by default, exact integers through uint256. `--whole-tokens` uses node precision without floating-point rounding. Eight-decimal ASI remains supported. |
+| Transfer amounts | Raw dust by default. Native transfers require a positive amount through `i64::MAX`; generic amount conversion still preserves uint256 values. `--whole-tokens` uses node precision without floating-point rounding. Eight-decimal ASI remains supported. |
 | Transfer/status/output | Keep typed upstream lifecycle errors and positive contract-result checks. Inclusion, finalization and execution are distinct; a timeout is unknown outcome, not successful execution or permission to send a new transfer. |
 | Public address validator / crypto conflict | Preserve `commands::validate_vault_address` as a public wrapper around the library validator, including base58 checks. Keep the maintained crypto implementation. |
 | README and network guide | Use current upstream documentation with ASI authority, migration and exact-image notes. |

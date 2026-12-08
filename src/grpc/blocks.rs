@@ -75,6 +75,7 @@ impl F1r3flyApi {
         let query = BlocksQueryByHeight {
             start_block_number,
             end_block_number,
+            include_missing: true,
         };
         let stream = client
             .get_blocks_by_heights(query)
@@ -100,6 +101,18 @@ impl F1r3flyApi {
             match response.message {
                 Some(Message::Error(error)) => return Err(rejected(operation, &error)),
                 Some(Message::BlockInfo(block_info)) => blocks.push(block_info),
+                Some(Message::Pruned(error)) => {
+                    return Err(Error::decode(
+                        operation,
+                        format!("Block history pruned: {error:?}"),
+                    ))
+                }
+                Some(Message::Unavailable(error)) => {
+                    return Err(Error::decode(
+                        operation,
+                        format!("Block history unavailable: {error:?}"),
+                    ))
+                }
                 None => return Err(Error::decode("block stream", "empty message")),
             }
         }

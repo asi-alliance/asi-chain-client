@@ -70,6 +70,11 @@ pub enum Unforgeable {
     Private(Vec<u8>),
     DeployId(Vec<u8>),
     DeployerId(Vec<u8>),
+    AuthorityId(Vec<u8>),
+    PrincipalId {
+        key_family: u32,
+        public_key: Vec<u8>,
+    },
     SysAuthToken,
 }
 
@@ -171,6 +176,11 @@ impl RhoValue {
                 .as_i64()
                 .map(i128::from)
                 .or_else(|| data().ok()?.as_u64().map(i128::from))
+                .or_else(|| {
+                    let text = data().ok()?.as_str()?;
+                    let value = text.parse::<i128>().ok()?;
+                    (value.to_string() == text).then_some(value)
+                })
                 .ok_or_else(|| Error::decode("value", format!("{range} expected, got {json}")))
         };
         let narrow = |range: &'static str| -> Error {
@@ -266,6 +276,23 @@ fn node_json_unforgeable(data: &Value) -> Result<Unforgeable> {
         .filter(|object| object.len() == 1)
         .and_then(|object| object.iter().next())
         .ok_or_else(|| malformed(data))?;
+    if kind == "UnforgPrincipal" {
+        let key_family = body
+            .get("key_family")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| malformed(data))?;
+        let public_key = hex_field(
+            body.get("public_key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| malformed(data))?,
+            data,
+        )?;
+        return Ok(Unforgeable::PrincipalId {
+            key_family,
+            public_key,
+        });
+    }
     let id = hex_field(
         body.get("data")
             .and_then(Value::as_str)
@@ -276,6 +303,7 @@ fn node_json_unforgeable(data: &Value) -> Result<Unforgeable> {
         "UnforgPrivate" => Unforgeable::Private(id),
         "UnforgDeploy" => Unforgeable::DeployId(id),
         "UnforgDeployer" => Unforgeable::DeployerId(id),
+        "UnforgAuthority" => Unforgeable::AuthorityId(id),
         _ => return Err(malformed(data)),
     })
 }
@@ -482,6 +510,15 @@ impl fmt::Display for RhoValue {
                 Unforgeable::DeployId(id) => write!(f, "DeployId(0x{})", hex::encode(id)),
                 Unforgeable::DeployerId(id) => write!(f, "DeployerId(0x{})", hex::encode(id)),
                 Unforgeable::SysAuthToken => f.write_str("SysAuthToken"),
+                Unforgeable::AuthorityId(id) => write!(f, "AuthorityId(0x{})", hex::encode(id)),
+                Unforgeable::PrincipalId {
+                    key_family,
+                    public_key,
+                } => write!(
+                    f,
+                    "PrincipalId({key_family}, 0x{})",
+                    hex::encode(public_key)
+                ),
             },
             RhoValue::Bundle { body, read, write } => {
                 let kind = match (read, write) {
@@ -513,6 +550,45 @@ impl fmt::Display for Joined<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_integers_preserve_exact_values_and_type_bounds() {
+        for value in [i64::MIN, -1, 0, 9_007_199_254_740_993, i64::MAX] {
+            let quoted = serde_json::json!({"ExprInt": {"data": value.to_string()}});
+            let numeric = serde_json::json!({"ExprInt": {"data": value}});
+            assert_eq!(
+                RhoValue::from_node_json(&quoted).unwrap(),
+                RhoValue::Int(value)
+            );
+            assert_eq!(
+                RhoValue::from_node_json(&numeric).unwrap(),
+                RhoValue::Int(value)
+            );
+        }
+        let unsigned = serde_json::json!({"ExprUint64": {"data": u64::MAX.to_string()}});
+        assert_eq!(
+            RhoValue::from_node_json(&unsigned).unwrap(),
+            RhoValue::Uint64(u64::MAX)
+        );
+        for value in [
+            "",
+            " 1",
+            "+1",
+            "01",
+            "-0",
+            "1.0",
+            "1e3",
+            "9223372036854775808",
+            "-9223372036854775809",
+        ] {
+            let expr = serde_json::json!({"ExprInt": {"data": value}});
+            assert!(RhoValue::from_node_json(&expr).is_err(), "{value}");
+        }
+        for value in ["-1", "18446744073709551616"] {
+            let expr = serde_json::json!({"ExprUint64": {"data": value}});
+            assert!(RhoValue::from_node_json(&expr).is_err(), "{value}");
+        }
+    }
     use f1r3fly_models::rhoapi::{
         EList, EMap, EPlus, ETuple, GBigRational, GFixedPoint, GPrivate, KeyValuePair, Send,
     };
@@ -583,6 +659,28 @@ mod tests {
             ),
         ] {
             assert_eq!(decode(instance).unwrap().to_string(), text);
+        }
+    }
+
+    #[test]
+    fn legacy_json_cost_names_keep_their_identity() {
+        for (json, expected) in [
+            (
+                serde_json::json!({"ExprUnforg":{"data":{"UnforgAuthority":{"data":"ab"}}}}),
+                Unforgeable::AuthorityId(vec![0xab]),
+            ),
+            (
+                serde_json::json!({"ExprUnforg":{"data":{"UnforgPrincipal":{"key_family":1,"public_key":"04ab"}}}}),
+                Unforgeable::PrincipalId {
+                    key_family: 1,
+                    public_key: vec![4, 0xab],
+                },
+            ),
+        ] {
+            assert_eq!(
+                RhoValue::from_node_json(&json).unwrap(),
+                RhoValue::Unforgeable(expected)
+            );
         }
     }
 

@@ -26,8 +26,15 @@ impl Shard {
         let keep = std::env::var_os("FIREFLY_KEEP_SHARD").is_some();
         let shard = Shard { topology, keep };
 
-        let image = image();
-        run(Command::new("docker").args(["pull", &image]))?;
+        let image = image()?;
+        match std::env::var("FIREFLY_NODE_PULL_POLICY")
+            .as_deref()
+            .unwrap_or("always")
+        {
+            "always" => run(Command::new("docker").args(["pull", &image]))?,
+            "never" => run(Command::new("docker").args(["image", "inspect", &image]))?,
+            other => return Err(format!("invalid FIREFLY_NODE_PULL_POLICY: {other}")),
+        }
         println!("node image {image} at {}", shard.image_digest(&image));
 
         write_shard_files(&shard_dir(), &shard.topology)?;
@@ -104,13 +111,7 @@ impl Shard {
 
     fn image_digest(&self, image: &str) -> String {
         Command::new("docker")
-            .args([
-                "image",
-                "inspect",
-                "--format",
-                "{{index .RepoDigests 0}}",
-                image,
-            ])
+            .args(["image", "inspect", "--format", "{{.Id}}", image])
             .output()
             .ok()
             .filter(|out| out.status.success())
@@ -199,8 +200,9 @@ fn write_shard_files(dir: &Path, topology: &Path) -> Result<(), String> {
         }
     }
 
-    let node_conf = std::fs::read_to_string(topology.join("node.conf"))
+    let mut node_conf = std::fs::read_to_string(topology.join("node.conf"))
         .map_err(|e| format!("node.conf: {e}"))?;
+    node_conf.push_str("\ncasper.genesis-block-data.protocol-version = 7\n");
     for (node, key) in [
         ("boot", &*keys::BOOT),
         ("validator1", &*keys::VALIDATOR1),
@@ -219,8 +221,9 @@ fn write_shard_files(dir: &Path, topology: &Path) -> Result<(), String> {
     write(
         dir.join("shard.env"),
         &format!(
-            "IT_SHARD_DIR={}\nIT_BOOT_NODE_ID={boot_node_id}\n",
-            dir.display()
+            "IT_SHARD_DIR={}\nIT_BOOT_NODE_ID={boot_node_id}\nFIREFLY_NODE_IMAGE={}\n",
+            dir.display(),
+            image()?
         ),
     )
 }
@@ -298,9 +301,11 @@ impl Drop for Shard {
     }
 }
 
-pub fn image() -> String {
+pub fn image() -> Result<String, String> {
     std::env::var("FIREFLY_NODE_IMAGE")
-        .unwrap_or_else(|_| "public.ecr.aws/l2u2v4a8/asi-chain/node-rust@sha256:e6e82cdc5c9bc794367e15314d9c22256a8ebc0b2457d9492d633b2453c4c1df".to_string())
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "Set FIREFLY_NODE_IMAGE to the matching cost-accounted node image".into())
 }
 
 fn topology_dir() -> PathBuf {

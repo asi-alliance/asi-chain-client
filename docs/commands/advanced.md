@@ -174,7 +174,7 @@ node_cli bond-validator --stake <AMOUNT> --private-key-file <PATH> [OPTIONS]
 | `--propose` | false | Propose block after bonding; `--grpc` must then be the node's internal API |
 | `--max-wait` | `300` | Max seconds to wait for finalization |
 | `--observer` | none | HTTP endpoint, optionally with a base path, of a second node polled alongside the deploy node for the verdict; without it, only the deploy node is polled |
-| `--phlo-limit` | `5000000000` | Most phlo the bond deploy may spend |
+| `--phlo-limit` | `5000000` | Most phlo the bond deploy may spend |
 | `--phlo-price` | `1` | Price per phlo, in the native token's base units |
 | `--shard-id` | `root` | Shard the deploy is signed for (env `FIREFLY_SHARD_ID`) |
 
@@ -186,7 +186,7 @@ timeout.
 
 **Fund the validator's vault first.** The bond is paid for by the key being
 bonded, and the vault must hold `phlo limit × phlo price` **plus** the stake at
-submission. `bond-validator` defaults to a phlo limit of 5,000,000,000 and a
+submission. `bond-validator` defaults to a phlo limit of 5,000,000 and a
 phlo price of 1. An under-funded vault does not reject the deploy: it
 is included in a block and fails there with
 `systemDeployError: "Deploy payment failed: Insufficient funds"`. See
@@ -238,7 +238,7 @@ node_cli unbond-validator --private-key-file <PATH> [OPTIONS]
 | `--timeout` | `30` | Seconds a single request to a node may take (at least 1) |
 | `--max-wait` | `300` | Max seconds to wait for finalization |
 | `--observer` | none | HTTP endpoint, optionally with a base path, of a second node polled alongside the deploy node for the verdict; without it, only the deploy node is polled |
-| `--phlo-limit` | `5000000000` | Most phlo the withdrawal deploy may spend |
+| `--phlo-limit` | `5000000` | Most phlo the withdrawal deploy may spend |
 | `--phlo-price` | `1` | Price per phlo, in the native token's base units |
 | `--shard-id` | `root` | Shard the deploy is signed for (env `FIREFLY_SHARD_ID`) |
 

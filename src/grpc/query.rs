@@ -22,6 +22,42 @@ fn is_exploratory_capacity_rejection(status: &tonic::Status) -> bool {
 }
 
 impl F1r3flyApi {
+    pub(crate) async fn get_finalized_data_at_deploy_id(
+        &self,
+        deploy_id: &str,
+        timeout_secs: u64,
+        poll_interval_secs: u64,
+    ) -> Result<Vec<Par>> {
+        use f1r3fly_models::casper::v1::last_finalized_block_response::Message;
+        use f1r3fly_models::casper::LastFinalizedBlockQuery;
+
+        let interval = poll_interval_secs.max(1);
+        poll_data(
+            || async {
+                let mut client = self.deploy_client().await?;
+                let response = client
+                    .last_finalized_block(LastFinalizedBlockQuery {})
+                    .await
+                    .map_err(|status| self.grpc_error(status))?
+                    .into_inner();
+                let block = match response.message {
+                    Some(Message::BlockInfo(block)) => block.block_info,
+                    Some(Message::Error(error)) => {
+                        return Err(rejected("lastFinalizedBlock", &error));
+                    }
+                    None => None,
+                }
+                .filter(|block| !block.block_hash.is_empty())
+                .ok_or_else(|| Error::decode("lastFinalizedBlock", "missing block metadata"))?;
+                self.get_data_at_deploy_id(deploy_id, &block.block_hash)
+                    .await
+            },
+            timeout_secs / interval,
+            std::time::Duration::from_secs(interval),
+        )
+        .await
+    }
+
     pub async fn exploratory_deploy(
         &self,
         rho_code: &str,
@@ -65,6 +101,10 @@ impl F1r3flyApi {
             ExploratoryDeployResponseMessage::Error(error) => {
                 Err(rejected("the exploratory deploy", &error))
             }
+            ExploratoryDeployResponseMessage::Pruned(error) => Err(Error::decode(
+                "exploratory deploy",
+                format!("State pruned: {error:?}"),
+            )),
             ExploratoryDeployResponseMessage::Result(result) => {
                 let block = result.block.ok_or_else(|| {
                     Error::decode(
@@ -116,7 +156,92 @@ impl F1r3flyApi {
             Some(rho_data_response::Message::Error(error)) => {
                 Err(rejected("the getDataAtName read", &error))
             }
+            Some(rho_data_response::Message::Pruned(error)) => Err(Error::decode(
+                "getDataAtName",
+                format!("State pruned: {error:?}"),
+            )),
             None => Err(Error::decode("getDataAtName response", "empty message")),
         }
+    }
+}
+
+async fn poll_data<T, E, F, Fut>(
+    mut read: F,
+    attempts: u64,
+    interval: std::time::Duration,
+) -> std::result::Result<Vec<T>, E>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Vec<T>, E>>,
+{
+    let mut remaining = attempts.max(1);
+    loop {
+        let data = read().await?;
+        if !data.is_empty() || remaining == 1 {
+            return Ok(data);
+        }
+        remaining -= 1;
+        tokio::time::sleep(interval).await;
+    }
+}
+
+#[cfg(test)]
+mod finalized_data_tests {
+    use super::poll_data;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn waits_for_data_from_later_finalized_state() {
+        let reads = Cell::new(0);
+        let result = poll_data(
+            || {
+                reads.set(reads.get() + 1);
+                std::future::ready(Ok::<_, &str>(if reads.get() == 3 {
+                    vec![42]
+                } else {
+                    vec![]
+                }))
+            },
+            5,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(result, Ok(vec![42]));
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn empty_results_stop_at_the_read_limit() {
+        for (attempts, expected) in [(0, 1), (1, 1), (3, 3)] {
+            let reads = Cell::new(0);
+            let result = poll_data(
+                || {
+                    reads.set(reads.get() + 1);
+                    std::future::ready(Ok::<Vec<u8>, &str>(vec![]))
+                },
+                attempts,
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(result, Ok(vec![]));
+            assert_eq!(reads.get(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_errors_are_not_empty_results_or_retried() {
+        let reads = Cell::new(0);
+        let result = poll_data(
+            || {
+                reads.set(reads.get() + 1);
+                std::future::ready(Err::<Vec<u8>, _>("state unavailable"))
+            },
+            5,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(result, Err("state unavailable"));
+        assert_eq!(reads.get(), 1);
     }
 }

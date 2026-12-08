@@ -14,13 +14,18 @@ parsing, signing. No node, no Docker.
 
 ## Integration tests
 
+Set `FIREFLY_NODE_IMAGE` to a cost-accounted image built from the node revision in `Cargo.toml`.
+For a local image, set `FIREFLY_NODE_PULL_POLICY=never`.
+The harness checks that the local image exists and records its digest.
+Its generated genesis configuration uses `src/asi-resource-policy.hex` with eight ASI decimals.
+The final node revision and live acceptance remain pending additional node updates.
+
 ```bash
 cargo test --release --features integration --test integration
 ```
 
-Requires Docker. The harness pulls the node image, records the digest it
-pulled, brings up the shard, waits on chain state, runs the tests, and tears
-everything down.
+The suite requires Docker. It starts a disposable shard, waits for chain state, runs the tests, and removes the shard.
+The default pull policy is `always`. The `never` policy uses an existing local image.
 
 The `integration` feature is what makes the suite honest: without it the
 target does not build at all, so a missing shard is a hard error rather than
@@ -32,7 +37,8 @@ returned early and 28 of them "passed" in 0.63 seconds without a node.
 
 | Variable | Effect |
 |---|---|
-| `FIREFLY_NODE_IMAGE` | Node image to run. Default: the immutable ASI acceptance image in [ASI migration](asi-migration.md) |
+| `FIREFLY_NODE_IMAGE` | Required image for the cost-accounted revision in `Cargo.toml`. There is no classic-node fallback. |
+| `FIREFLY_NODE_PULL_POLICY` | `always` pulls the image. `never` checks and uses a local image. |
 | `FIREFLY_KEEP_SHARD` | Leave the shard up after the run, for debugging |
 | `RUST_LOG` | Passed to every node; the topology's own filter applies otherwise |
 

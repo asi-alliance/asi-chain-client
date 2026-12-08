@@ -609,10 +609,6 @@ impl F1r3flyConnectionManager {
             }
         };
 
-        // Both reads come after finalization, so a failed read must not look
-        // retryable: the deploy is already final. A deploy that writes nothing
-        // to deployId reads as an empty payload, so every data error is a
-        // failed read.
         let unreadable = |cause: Error| {
             tracing::warn!(deploy_id = %deploy_id, %block_hash, %cause, "Failed to read the deploy's result");
             Error::DeployResultUnreadable {
@@ -623,7 +619,11 @@ impl F1r3flyConnectionManager {
         };
         let data = self
             .api
-            .get_data_at_deploy_id(&deploy_id, &block_hash)
+            .get_finalized_data_at_deploy_id(
+                &deploy_id,
+                self.config.finalization_timeout_secs as u64,
+                self.config.poll_interval_secs,
+            )
             .await
             .map_err(unreadable);
         let detail = match self.deploy_detail(source, &deploy_id).await {
